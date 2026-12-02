@@ -173,69 +173,44 @@ static NSString *PiPSub_ScanLabelText(UIView *view, NSInteger depth) {
     return best;
 }
 
-static NSArray<NSDictionary *> *PiPSub_GroupCaptionsIntoCues(NSArray<NSDictionary *> *sorted, MLFormat3Captions *captions) {
+static NSArray<NSDictionary *> *PiPSub_GroupCaptionsIntoCues(NSArray<NSDictionary *> *sorted) {
     // The captions tree is word-level: the on-device log showed 35,465
     // entries for one video, while _visibleCaptions held ~a dozen words
     // for the line on screen. Burning one tree entry per frame would show
-    // a single flashing word. MLFormat3Captions' own `windows` tree is
-    // YouTube's grouping of those words into display cues, so merge each
-    // caption into the first window (by start order) containing its start.
-    // Returns nil when windows are unavailable or grouping merges nothing,
-    // in which case the caller keeps the ungrouped snapshot.
-    if (!captions || sorted.count < 2) return nil;
-    NSMutableArray<NSDictionary *> *windows = [NSMutableArray array];
-    @try {
-        YTIntervalTree *tree = [captions windows];
-        if (tree) {
-            [tree enumerateAllIntervalsWithBlock:^(YTInterval *interval) {
-                CGFloat s = 0, e = 0;
-                @try { s = [interval start]; e = [interval stop]; } @catch (id ex) {}
-                if (e > s) [windows addObject:@{@"start": @(s), @"end": @(e)}];
-            }];
-        }
-        if (windows.count == 0) {
-            YTIntervalTree *implicit = [captions implicitWindows];
-            if (implicit) {
-                [implicit enumerateAllIntervalsWithBlock:^(YTInterval *interval) {
-                    CGFloat s = 0, e = 0;
-                    @try { s = [interval start]; e = [interval stop]; } @catch (id ex) {}
-                    if (e > s) [windows addObject:@{@"start": @(s), @"end": @(e)}];
-                }];
-            }
-        }
-    } @catch (id ex) { return nil; }
-    if (windows.count == 0) return nil;
-    [windows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [a[@"start"] compare:b[@"start"]];
-    }];
+    // a single flashing word. The first grouping attempt used
+    // MLFormat3Captions' `windows` tree, but that produced 1 cue for the
+    // whole track (a single default window) — i.e. the entire transcript
+    // as one cue — so it must not be used for time grouping. Instead,
+    // merge consecutive entries separated by a short pause: a new cue
+    // starts on a gap over 1s, a cue longer than 8s, or text over 240
+    // characters. Returns nil when grouping merges nothing, in which case
+    // the caller keeps the ungrouped snapshot.
+    if (sorted.count < 2) return nil;
     NSMutableArray<NSDictionary *> *cues = [NSMutableArray array];
     NSMutableString *acc = nil;
-    NSInteger accWindow = -1;
-    NSUInteger wi = 0;
+    CGFloat cueStart = 0, cueEnd = 0, prevEnd = 0;
+    BOOL first = YES;
     for (NSDictionary *entry in sorted) {
-        CGFloat capStart = [entry[@"start"] doubleValue];
-        while (wi < windows.count && [windows[wi][@"end"] doubleValue] <= capStart) wi++;
-        BOOL inWindow = (wi < windows.count && capStart >= [windows[wi][@"start"] doubleValue] && capStart < [windows[wi][@"end"] doubleValue]);
-        if (inWindow && (NSInteger)wi == accWindow) {
-            if (acc.length > 0) [acc appendString:@" "];
-            [acc appendString:entry[@"text"]];
-        } else if (inWindow) {
+        CGFloat s = [entry[@"start"] doubleValue];
+        CGFloat e = [entry[@"end"] doubleValue];
+        BOOL newCue = first || (s - prevEnd > 1.0) || (e - cueStart > 8.0) || (acc.length > 240);
+        if (newCue) {
             if (acc.length > 0) {
-                [cues addObject:@{@"start": windows[accWindow][@"start"], @"end": windows[accWindow][@"end"], @"text": [acc copy]}];
+                [cues addObject:@{@"start": @(cueStart), @"end": @(cueEnd), @"text": [acc copy]}];
             }
             acc = [NSMutableString stringWithString:entry[@"text"]];
-            accWindow = (NSInteger)wi;
+            cueStart = s;
+            cueEnd = e;
         } else {
-            if (acc.length > 0) {
-                [cues addObject:@{@"start": windows[accWindow][@"start"], @"end": windows[accWindow][@"end"], @"text": [acc copy]}];
-                acc = nil;
-                accWindow = -1;
-            }
-            [cues addObject:entry];
+            if (acc.length > 0) [acc appendString:@" "];
+            [acc appendString:entry[@"text"]];
+            if (e > cueEnd) cueEnd = e;
         }
+        if (e > prevEnd) prevEnd = e;
+        first = NO;
     }
     if (acc.length > 0) {
-        [cues addObject:@{@"start": windows[accWindow][@"start"], @"end": windows[accWindow][@"end"], @"text": [acc copy]}];
+        [cues addObject:@{@"start": @(cueStart), @"end": @(cueEnd), @"text": [acc copy]}];
     }
     if (cues.count >= sorted.count) return nil;
     return cues;
@@ -290,7 +265,7 @@ static void PiPSub_RefreshSnapshot(void) {
         return [a[@"start"] compare:b[@"start"]];
     }];
     NSUInteger rawCaptionCount = snapshot.count;
-    NSArray<NSDictionary *> *grouped = PiPSub_GroupCaptionsIntoCues(snapshot, captions);
+    NSArray<NSDictionary *> *grouped = PiPSub_GroupCaptionsIntoCues(snapshot);
     if (grouped) snapshot = [grouped mutableCopy];
     NSString *labelText = nil;
     @try { labelText = PiPSub_ScanLabelText([vc view], 0); } @catch (id ex) { labelText = nil; }
@@ -732,7 +707,14 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
 - (void)startPictureInPicture {
     %orig;
     PiPSub_PiPActive = YES;
-    PiPSub_Log(@"PiP started (legacy=%d)", LegacyPiP() ? 1 : 0);
+    PiPSub_Log(@"PiP started (via startPictureInPicture, legacy=%d)", LegacyPiP() ? 1 : 0);
+    PiPSub_StartRefreshTimer();
+}
+
+- (void)startPictureInPictureWithCompletionHandler:(void (^)(NSError *error))completionHandler {
+    %orig;
+    PiPSub_PiPActive = YES;
+    PiPSub_Log(@"PiP started (via startWithCompletionHandler, legacy=%d)", LegacyPiP() ? 1 : 0);
     PiPSub_StartRefreshTimer();
 }
 
@@ -740,6 +722,73 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
     %orig;
     PiPSub_PiPActive = NO;
     PiPSub_StopRefreshTimer();
+}
+
+- (void)stopPictureInPictureWithCompletionHandler:(void (^)(void))completionHandler {
+    %orig;
+    PiPSub_PiPActive = NO;
+    PiPSub_StopRefreshTimer();
+}
+
+%end
+
+// PiP-active detection must not rely on AVPictureInPictureController's
+// -startPictureInPicture alone: the 0.1.2 on-device log had snapshots but
+// no "PiP started" line, so YouTube 21.x may start PiP via the
+// completion-handler variant, via MLPIPController, or via the delegate
+// callbacks below. The delegate DidStart/DidStop callbacks set/clear the
+// flag; activate/deactivate only log, because activate may also run at
+// player setup and must not mark inline playback as PiP.
+%hook MLPIPControllerImpl
+
+- (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    %orig;
+    PiPSub_PiPActive = YES;
+    PiPSub_Log(@"PiP started (via MLPIPControllerImpl delegate, legacy=%d)", LegacyPiP() ? 1 : 0);
+    PiPSub_StartRefreshTimer();
+}
+
+- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    %orig;
+    PiPSub_PiPActive = NO;
+    PiPSub_StopRefreshTimer();
+}
+
+- (void)activatePiPController {
+    %orig;
+    PiPSub_Log(@"MLPIPControllerImpl activatePiPController called");
+}
+
+- (void)deactivatePiPController {
+    %orig;
+    PiPSub_Log(@"MLPIPControllerImpl deactivatePiPController called");
+}
+
+%end
+
+%hook MLPIPController
+
+- (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    %orig;
+    PiPSub_PiPActive = YES;
+    PiPSub_Log(@"PiP started (via MLPIPController delegate, legacy=%d)", LegacyPiP() ? 1 : 0);
+    PiPSub_StartRefreshTimer();
+}
+
+- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    %orig;
+    PiPSub_PiPActive = NO;
+    PiPSub_StopRefreshTimer();
+}
+
+- (void)activatePiPController {
+    %orig;
+    PiPSub_Log(@"MLPIPController activatePiPController called");
+}
+
+- (void)deactivatePiPController {
+    %orig;
+    PiPSub_Log(@"MLPIPController deactivatePiPController called");
 }
 
 %end
