@@ -51,8 +51,10 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <UIKit/UIKit.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <substrate.h>
 #import <YouTubeHeader/HAMSBDLSampleBufferRenderingView.h>
 #import <YouTubeHeader/MLCaption.h>
 #import <YouTubeHeader/MLCaptionSegment.h>
@@ -1089,6 +1091,69 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 
 %end
 
+// VT decoder probe (0.1.8): the 0.1.7 log proved HAMSBDL never receives
+// enqueueSampleBuffer: at all (it has no override; the synchronizer feeds
+// the renderer directly), so no ObjC enqueue point ever sees a decoded
+// frame. The decoded pixels exist only inside Apple's decoder. If the
+// renderer decodes via VTDecompressionSession, wrapping its output
+// callback gives us each decoded CVPixelBuffer with its PTS — the one
+// remaining burn-in point (draw into the buffer in the callback, before
+// the compositor reads it). Log-only for now: count sessions, and log
+// sampled decoded frames (status, format, size, PTS). Pass-through:
+// the original callback always runs with the original arguments.
+typedef struct {
+    VTDecompressionOutputCallback origCallback;
+    void *origRefCon;
+} PiPSub_VTCallbackCtx;
+static OSStatus (*PiPSub_OrigVTCreate)(CFAllocatorRef, CMVideoFormatDescriptionRef, CFDictionaryRef, CFDictionaryRef, const VTDecompressionOutputCallbackRecord *, VTDecompressionSessionRef *);
+static NSUInteger PiPSub_VTFrameCount;
+static void PiPSub_VTOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags, CVImageBufferRef imageBuffer, CMTime presentationTimeStamp, CMTime presentationDuration) {
+    PiPSub_VTCallbackCtx *ctx = (PiPSub_VTCallbackCtx *)refCon;
+    PiPSub_VTFrameCount++;
+    if (PiPSub_VTFrameCount <= 5 || PiPSub_VTFrameCount % 60 == 0) {
+        OSType fmt = imageBuffer ? CVPixelBufferGetPixelFormatType(imageBuffer) : 0;
+        size_t w = imageBuffer ? CVPixelBufferGetWidth(imageBuffer) : 0;
+        size_t h = imageBuffer ? CVPixelBufferGetHeight(imageBuffer) : 0;
+        PiPSub_Log(@"vt probe [#%lu]: status=%d img=%d fmt=%08x %lux%lu pts=%.2f flags=%u",
+                   (unsigned long)PiPSub_VTFrameCount, (int)status, imageBuffer ? 1 : 0,
+                   (unsigned)fmt, (unsigned long)w, (unsigned long)h,
+                   CMTIME_IS_VALID(presentationTimeStamp) ? CMTimeGetSeconds(presentationTimeStamp) : -1,
+                   (unsigned)infoFlags);
+    }
+    if (ctx && ctx->origCallback) {
+        ctx->origCallback(ctx->origRefCon, sourceFrameRefCon, status, infoFlags, imageBuffer, presentationTimeStamp, presentationDuration);
+    }
+}
+static OSStatus PiPSub_VTCreate(CFAllocatorRef allocator, CMVideoFormatDescriptionRef formatDesc, CFDictionaryRef decoderSpec, CFDictionaryRef destAttrs, const VTDecompressionOutputCallbackRecord *outputCallback, VTDecompressionSessionRef *sessionOut) {
+    VTDecompressionOutputCallbackRecord wrapped = { NULL, NULL };
+    PiPSub_VTCallbackCtx *ctx = NULL;
+    if (outputCallback && outputCallback->decompressionOutputCallback) {
+        ctx = (PiPSub_VTCallbackCtx *)calloc(1, sizeof(PiPSub_VTCallbackCtx));
+        ctx->origCallback = outputCallback->decompressionOutputCallback;
+        ctx->origRefCon = outputCallback->decompressionOutputRefCon;
+        wrapped.decompressionOutputCallback = PiPSub_VTOutputCallback;
+        wrapped.decompressionOutputRefCon = ctx;
+        outputCallback = &wrapped;
+    }
+    OSStatus status = PiPSub_OrigVTCreate(allocator, formatDesc, decoderSpec, destAttrs, outputCallback, sessionOut);
+    if (status == noErr) {
+        CMVideoDimensions dims = formatDesc ? CMVideoFormatDescriptionGetDimensions(formatDesc) : (CMVideoDimensions){0, 0};
+        OSType sub = formatDesc ? CMFormatDescriptionGetMediaSubType(formatDesc) : 0;
+        char subChars[5] = {(char)((sub >> 24) & 0xFF), (char)((sub >> 16) & 0xFF), (char)((sub >> 8) & 0xFF), (char)(sub & 0xFF), 0};
+        PiPSub_Log(@"vt probe: session created sub=%s %dx%d", subChars, (int)dims.width, (int)dims.height);
+    }
+    return status;
+}
+static void PiPSub_InstallVTProbe(void) {
+    if (PiPSub_OrigVTCreate) return;
+    MSHookFunction((void *)VTDecompressionSessionCreate, (void *)PiPSub_VTCreate, (void **)&PiPSub_OrigVTCreate);
+    if (PiPSub_OrigVTCreate) {
+        PiPSub_Log(@"vt probe: VTDecompressionSessionCreate hooked");
+    } else {
+        PiPSub_Log(@"vt probe: hook failed");
+    }
+}
+
 %ctor {
     PiPSub_Lock = [[NSObject alloc] init];
     PiPSub_OverlayLock = [[NSObject alloc] init];
@@ -1108,4 +1173,5 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
     PiPSub_Log(@"=== launch === loaded (standalone), log: %@", PiPSub_LogPath());
     %init(PiPSubtitles);
     PiPSub_InstallRendererHook();
+    PiPSub_InstallVTProbe();
 }
