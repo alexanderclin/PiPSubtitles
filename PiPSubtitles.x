@@ -940,11 +940,39 @@ static void PiPSub_TrySwapContentSource(void) {
         PiPSub_Log(@"overlay: source class method: %s", sel_getName(method_getName(classMethods[i])));
     }
     if (classMethods) free(classMethods);
+    unsigned int instanceCount = 0;
+    Method *instanceMethods = class_copyMethodList([AVPictureInPictureControllerContentSource class], &instanceCount);
+    for (unsigned int i = 0; i < instanceCount && i < 60; i++) {
+        PiPSub_Log(@"overlay: source instance method: %s", sel_getName(method_getName(instanceMethods[i])));
+    }
+    if (instanceMethods) free(instanceMethods);
     id src = nil;
-    if ([(id)[AVPictureInPictureControllerContentSource class] respondsToSelector:sel]) {
-        src = ((id (*)(id, SEL, id))objc_msgSend)((id)[AVPictureInPictureControllerContentSource class], sel, (id)PiPSub_OverlayHostLayer);
-    } else {
-        PiPSub_Log(@"overlay: contentSourceWithSampleBufferDisplayLayer: not available at runtime");
+    // Try the plausible constructors in order; the class has no factory
+    // methods, so one of the inits must be how MLPIPController builds it.
+    static SEL initSels[4];
+    static dispatch_once_t initSelsOnce;
+    dispatch_once(&initSelsOnce, ^{
+        initSels[0] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:");
+        initSels[1] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:contentSourceDelegate:");
+        initSels[2] = NSSelectorFromString(@"initWithPlayerLayer:");
+        initSels[3] = NSSelectorFromString(@"initWithSampleBufferVideoRenderer:");
+    });
+    for (int i = 0; i < 4 && !src; i++) {
+        id candidate = [AVPictureInPictureControllerContentSource alloc];
+        if (![candidate respondsToSelector:initSels[i]]) continue;
+        PiPSub_Log(@"overlay: constructor %s exists", sel_getName(initSels[i]));
+        // Only call the display-layer constructors: passing the layer to
+        // a player-layer/renderer constructor would build a broken source.
+        if (i > 1) continue;
+        PiPSub_Log(@"overlay: trying constructor %s", sel_getName(initSels[i]));
+        if (i == 1) {
+            src = ((id (*)(id, SEL, id, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer, nil);
+        } else {
+            src = ((id (*)(id, SEL, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer);
+        }
+    }
+    if (!src) {
+        PiPSub_Log(@"overlay: no usable content-source constructor at runtime");
     }
     if (!src) {
         PiPSub_Log(@"overlay: display-layer source creation failed on swap");
