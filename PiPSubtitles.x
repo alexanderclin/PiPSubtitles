@@ -347,6 +347,7 @@ static void PiPSub_NoteCaptionController(id vc) {
 }
 
 static void PiPSub_OverlaySetText(NSString *text);
+static BOOL PiPSub_TriedSwap;
 static void PiPSub_StartRefreshTimer(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_StartRefreshTimer(); });
@@ -923,7 +924,6 @@ static CALayer *PiPSub_OverlayHostLayer;
 static CATextLayer *PiPSub_OverlayTextLayer;
 static NSString *PiPSub_OverlayLastText;
 static __weak AVPictureInPictureController *PiPSub_PiPController;
-static BOOL PiPSub_TriedSwap;
 static void PiPSub_TrySwapContentSource(void) {
     if (PiPSub_TriedSwap) return;
     AVPictureInPictureController *pip = PiPSub_PiPController;
