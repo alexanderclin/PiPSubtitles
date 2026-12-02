@@ -978,7 +978,18 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
     id result = orig ? orig(self, _cmd) : nil;
     PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
     if (PiPSub_OverlayHostLayer) {
-        AVPictureInPictureControllerContentSource *src = [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:(AVSampleBufferDisplayLayer *)PiPSub_OverlayHostLayer];
+        // The Theos SDK headers do not declare
+        // -initWithSampleBufferDisplayLayer: even though the API exists
+        // since iOS 15, so call it via objc_msgSend with a runtime
+        // availability check instead of a direct message send.
+        SEL overlaySel = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:");
+        AVPictureInPictureControllerContentSource *src = nil;
+        id overlayAlloc = [AVPictureInPictureControllerContentSource alloc];
+        if ([overlayAlloc respondsToSelector:overlaySel]) {
+            src = ((id (*)(id, SEL, id))objc_msgSend)(overlayAlloc, overlaySel, (id)PiPSub_OverlayHostLayer);
+        } else {
+            PiPSub_Log(@"overlay: initWithSampleBufferDisplayLayer: not available at runtime");
+        }
         if (src) {
             PiPSub_Log(@"overlay: content source replaced with display-layer source");
             return src;
