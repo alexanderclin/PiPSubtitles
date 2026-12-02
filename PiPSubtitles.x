@@ -933,13 +933,19 @@ static void PiPSub_TrySwapContentSource(void) {
         PiPSub_Log(@"overlay: contentSource not settable on %@", NSStringFromClass([pip class]));
         return;
     }
-    SEL sel = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:");
-    id overlayAlloc = [AVPictureInPictureControllerContentSource alloc];
-    if (![overlayAlloc respondsToSelector:sel]) {
-        PiPSub_Log(@"overlay: initWithSampleBufferDisplayLayer: not available at runtime");
-        return;
+    SEL sel = NSSelectorFromString(@"contentSourceWithSampleBufferDisplayLayer:");
+    unsigned int methodCount = 0;
+    Method *classMethods = class_copyMethodList(object_getClass([AVPictureInPictureControllerContentSource class]), &methodCount);
+    for (unsigned int i = 0; i < methodCount && i < 40; i++) {
+        PiPSub_Log(@"overlay: source class method: %s", sel_getName(method_getName(classMethods[i])));
     }
-    id src = ((id (*)(id, SEL, id))objc_msgSend)(overlayAlloc, sel, (id)PiPSub_OverlayHostLayer);
+    if (classMethods) free(classMethods);
+    id src = nil;
+    if ([(id)[AVPictureInPictureControllerContentSource class] respondsToSelector:sel]) {
+        src = ((id (*)(id, SEL, id))objc_msgSend)((id)[AVPictureInPictureControllerContentSource class], sel, (id)PiPSub_OverlayHostLayer);
+    } else {
+        PiPSub_Log(@"overlay: contentSourceWithSampleBufferDisplayLayer: not available at runtime");
+    }
     if (!src) {
         PiPSub_Log(@"overlay: display-layer source creation failed on swap");
         return;
@@ -1013,16 +1019,15 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
     PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
     if (PiPSub_OverlayHostLayer) {
         // The Theos SDK headers do not declare
-        // -initWithSampleBufferDisplayLayer: even though the API exists
-        // since iOS 15, so call it via objc_msgSend with a runtime
+        // +contentSourceWithSampleBufferDisplayLayer: even though the API
+        // exists since iOS 15, so call it via objc_msgSend with a runtime
         // availability check instead of a direct message send.
-        SEL overlaySel = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:");
+        SEL overlaySel = NSSelectorFromString(@"contentSourceWithSampleBufferDisplayLayer:");
         AVPictureInPictureControllerContentSource *src = nil;
-        id overlayAlloc = [AVPictureInPictureControllerContentSource alloc];
-        if ([overlayAlloc respondsToSelector:overlaySel]) {
-            src = ((id (*)(id, SEL, id))objc_msgSend)(overlayAlloc, overlaySel, (id)PiPSub_OverlayHostLayer);
+        if ([(id)[AVPictureInPictureControllerContentSource class] respondsToSelector:overlaySel]) {
+            src = ((id (*)(id, SEL, id))objc_msgSend)((id)[AVPictureInPictureControllerContentSource class], overlaySel, (id)PiPSub_OverlayHostLayer);
         } else {
-            PiPSub_Log(@"overlay: initWithSampleBufferDisplayLayer: not available at runtime");
+            PiPSub_Log(@"overlay: contentSourceWithSampleBufferDisplayLayer: not available at runtime");
         }
         if (src) {
             PiPSub_Log(@"overlay: content source replaced with display-layer source");
