@@ -915,9 +915,12 @@ static void PiPSub_InstallHAMSBDLHook(void) {
 static NSUInteger PiPSub_ProbeLayerCount;
 static NSUInteger PiPSub_ProbeRendererCount;
 static NSTimeInterval PiPSub_ProbeLastLog;
+static void PiPSub_InstallVTProbe(void);
 static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer, const void *owner) {
     static dispatch_once_t PiPSub_RendererHookOnce;
     dispatch_once(&PiPSub_RendererHookOnce, ^{ PiPSub_InstallRendererHook(); });
+    static dispatch_once_t PiPSub_VTProbeOnce;
+    dispatch_once(&PiPSub_VTProbeOnce, ^{ PiPSub_InstallVTProbe(); });
     PiPSub_DumpHAMInfo();
     if (!PiPSubtitlesEnabled() || !PiPSub_PiPActive || LegacyPiP()) return NULL;
     if (sampleBuffer) {
@@ -1146,6 +1149,7 @@ static OSStatus PiPSub_VTCreate(CFAllocatorRef allocator, CMVideoFormatDescripti
 }
 static void PiPSub_InstallVTProbe(void) {
     if (PiPSub_OrigVTCreate) return;
+    PiPSub_Log(@"vt probe: installing hook...");
     MSHookFunction((void *)VTDecompressionSessionCreate, (void *)PiPSub_VTCreate, (void **)&PiPSub_OrigVTCreate);
     if (PiPSub_OrigVTCreate) {
         PiPSub_Log(@"vt probe: VTDecompressionSessionCreate hooked");
@@ -1173,5 +1177,4 @@ static void PiPSub_InstallVTProbe(void) {
     PiPSub_Log(@"=== launch === loaded (standalone), log: %@", PiPSub_LogPath());
     %init(PiPSubtitles);
     PiPSub_InstallRendererHook();
-    PiPSub_InstallVTProbe();
 }
