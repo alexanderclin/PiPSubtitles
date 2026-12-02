@@ -946,28 +946,43 @@ static void PiPSub_TrySwapContentSource(void) {
     }
     if (instanceMethods) free(instanceMethods);
     id src = nil;
+    // The display-layer constructors need the sample-buffer playback
+    // delegate (PiP controls) from the current content source: reuse it
+    // so the swapped source behaves like the original one.
+    id curSource = nil;
+    if ([pip respondsToSelector:@selector(contentSource)]) {
+        curSource = ((id (*)(id, SEL))objc_msgSend)(pip, @selector(contentSource));
+    }
+    id playbackDelegate = nil;
+    if (curSource && [curSource respondsToSelector:@selector(sampleBufferPlaybackDelegate)]) {
+        playbackDelegate = ((id (*)(id, SEL))objc_msgSend)(curSource, @selector(sampleBufferPlaybackDelegate));
+    }
+    PiPSub_Log(@"overlay: current source=%@ delegate=%@", curSource ? NSStringFromClass([curSource class]) : @"(nil)", playbackDelegate ? NSStringFromClass([playbackDelegate class]) : @"(nil)");
     // Try the plausible constructors in order; the class has no factory
     // methods, so one of the inits must be how MLPIPController builds it.
-    static SEL initSels[4];
+    static SEL initSels[3];
     static dispatch_once_t initSelsOnce;
     dispatch_once(&initSelsOnce, ^{
-        initSels[0] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:");
-        initSels[1] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:contentSourceDelegate:");
+        initSels[0] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:playbackDelegate:");
+        initSels[1] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:initialRenderSize:playbackDelegate:");
         initSels[2] = NSSelectorFromString(@"initWithPlayerLayer:");
-        initSels[3] = NSSelectorFromString(@"initWithSampleBufferVideoRenderer:");
     });
-    for (int i = 0; i < 4 && !src; i++) {
+    for (int i = 0; i < 3 && !src; i++) {
         id candidate = [AVPictureInPictureControllerContentSource alloc];
         if (![candidate respondsToSelector:initSels[i]]) continue;
         PiPSub_Log(@"overlay: constructor %s exists", sel_getName(initSels[i]));
         // Only call the display-layer constructors: passing the layer to
-        // a player-layer/renderer constructor would build a broken source.
+        // a player-layer constructor would build a broken source.
         if (i > 1) continue;
         PiPSub_Log(@"overlay: trying constructor %s", sel_getName(initSels[i]));
-        if (i == 1) {
-            src = ((id (*)(id, SEL, id, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer, nil);
+        if (i == 0) {
+            src = ((id (*)(id, SEL, id, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer, playbackDelegate);
         } else {
-            src = ((id (*)(id, SEL, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer);
+            CGSize renderSize = CGSizeZero;
+            if (curSource && [curSource respondsToSelector:@selector(initialRenderSize)]) {
+                renderSize = ((CGSize (*)(id, SEL))objc_msgSend)(curSource, @selector(initialRenderSize));
+            }
+            src = ((id (*)(id, SEL, id, CGSize, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer, renderSize, playbackDelegate);
         }
     }
     if (!src) {
