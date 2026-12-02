@@ -978,7 +978,7 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
     id result = orig ? orig(self, _cmd) : nil;
     PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
     if (PiPSub_OverlayHostLayer) {
-        AVPictureInPictureControllerContentSource *src = [AVPictureInPictureControllerContentSource contentSourceWithSampleBufferDisplayLayer:(AVSampleBufferDisplayLayer *)PiPSub_OverlayHostLayer];
+        AVPictureInPictureControllerContentSource *src = [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:(AVSampleBufferDisplayLayer *)PiPSub_OverlayHostLayer];
         if (src) {
             PiPSub_Log(@"overlay: content source replaced with display-layer source");
             return src;
