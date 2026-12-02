@@ -682,7 +682,45 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
 
 // ----------------------------------------------------------------- hooks ---
 
-static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer);
+// Runtime class dump (0.1.5 probe): the renderer receives buffers with no
+// image buffer (fmt=0 in every probe line), so the decoded frames must
+// come from somewhere else — most likely HAM's own rendering view, whose
+// enqueue method is not in the public headers. Dump the methods/ivars of
+// the HAM classes once, so the real choke point can be hooked by its
+// actual selector instead of guessed. Log-only, no mutation.
+static void PiPSub_DumpHAMInfo(void) {
+    static dispatch_once_t PiPSub_DumpOnce;
+    dispatch_once(&PiPSub_DumpOnce, ^{
+        NSArray<NSString *> *names = @[@"HAMSBDLSampleBufferRenderingView", @"MLHAMSBDLSampleBufferRenderingView", @"HAMSampleBuffer", @"HAMFrameSource"];
+        for (NSString *name in names) {
+            Class cls = NSClassFromString(name);
+            if (!cls) {
+                PiPSub_Log(@"dump: %@ not found", name);
+                continue;
+            }
+            PiPSub_Log(@"dump: %@ superclass=%@", name, NSStringFromClass(class_getSuperclass(cls)));
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(cls, &methodCount);
+            unsigned int logged = 0;
+            for (unsigned int i = 0; methods && i < methodCount && logged < 60; i++) {
+                SEL sel = method_getName(methods[i]);
+                const char *types = method_getTypeEncoding(methods[i]);
+                PiPSub_Log(@"dump: %@ -%@ %s", name, NSStringFromSelector(sel), types ? types : "");
+                logged++;
+            }
+            if (methods) free(methods);
+            unsigned int ivarCount = 0;
+            Ivar *ivars = class_copyIvarList(cls, &ivarCount);
+            for (unsigned int i = 0; ivars && i < ivarCount && i < 40; i++) {
+                PiPSub_Log(@"dump: %@ ivar %s %s", name, ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i]) ?: "");
+            }
+            if (ivars) free(ivars);
+        }
+    });
+}
+
+static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer, const void *owner);
+static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBuffer);
 
 // AVSampleBufferVideoRenderer is iOS 17+ and the build targets iOS 15, so
 // a %hook on it is rejected under -Werror (unguarded availability). Hook
@@ -692,7 +730,7 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 // yet at load time.
 static IMP PiPSub_OrigRendererEnqueue = NULL;
 static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
-    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES);
+    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES, (__bridge const void *)self);
     typedef void (*PiPSub_OrigEnqueueFn)(id, SEL, CMSampleBufferRef);
     PiPSub_OrigEnqueueFn orig = (PiPSub_OrigEnqueueFn)PiPSub_OrigRendererEnqueue;
     if (!orig) {
@@ -734,9 +772,10 @@ static void PiPSub_InstallRendererHook(void) {
 static NSUInteger PiPSub_ProbeLayerCount;
 static NSUInteger PiPSub_ProbeRendererCount;
 static NSTimeInterval PiPSub_ProbeLastLog;
-static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer) {
+static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer, const void *owner) {
     static dispatch_once_t PiPSub_RendererHookOnce;
     dispatch_once(&PiPSub_RendererHookOnce, ^{ PiPSub_InstallRendererHook(); });
+    PiPSub_DumpHAMInfo();
     if (!PiPSubtitlesEnabled() || !PiPSub_PiPActive || LegacyPiP()) return NULL;
     if (sampleBuffer) {
         NSUInteger *countPtr = isRenderer ? &PiPSub_ProbeRendererCount : &PiPSub_ProbeLayerCount;
@@ -748,6 +787,12 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
             double ptsSec = CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : -1;
             CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sampleBuffer);
             OSType fmt = ib ? CVPixelBufferGetPixelFormatType(ib) : 0;
+            CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sampleBuffer);
+            OSType sub = fd ? CMFormatDescriptionGetMediaSubType(fd) : 0;
+            char subChars[5] = {(char)((sub >> 24) & 0xFF), (char)((sub >> 16) & 0xFF), (char)((sub >> 8) & 0xFF), (char)(sub & 0xFF), 0};
+            CMBlockBufferRef db = CMSampleBufferGetDataBuffer(sampleBuffer);
+            size_t dbLen = db ? CMBlockBufferGetDataLength(db) : 0;
+            size_t numSamples = CMSampleBufferGetNumSamples(sampleBuffer);
             NSString *probeText = PiPSub_CaptionTextForTime(ptsSec);
             NSArray<NSDictionary *> *snap = nil;
             @synchronized (PiPSub_Lock) { snap = PiPSub_Snapshot; }
@@ -756,8 +801,9 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
                 firstStart = [snap.firstObject[@"start"] doubleValue];
                 lastEnd = [snap.lastObject[@"end"] doubleValue];
             }
-            PiPSub_Log(@"enqueue probe [%@ #%lu]: pts=%.2f fmt=%08x text=%@ cues=%lu range=%.1f-%.1f",
-                       isRenderer ? @"renderer" : @"layer", (unsigned long)*countPtr, ptsSec, (unsigned)fmt,
+            PiPSub_Log(@"enqueue probe [%@ #%lu owner=%p]: pts=%.2f fmt=%08x img=%d samples=%lu sub=%s datalen=%lu text=%@ cues=%lu range=%.1f-%.1f",
+                       isRenderer ? @"renderer" : @"layer", (unsigned long)*countPtr, owner, ptsSec, (unsigned)fmt,
+                       ib ? 1 : 0, (unsigned long)numSamples, subChars, (unsigned long)dbLen,
                        probeText.length > 0 ? [probeText substringToIndex:MIN(40, probeText.length)] : @"(none)",
                        (unsigned long)snap.count, firstStart, lastEnd);
         }
@@ -772,7 +818,7 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 %hook AVSampleBufferDisplayLayer
 
 - (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, NO);
+    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, NO, (__bridge const void *)self);
     if (burned) {
         %orig(burned);
         CFRelease(burned);
