@@ -50,6 +50,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/message.h>
@@ -345,6 +346,7 @@ static void PiPSub_NoteCaptionController(id vc) {
     else dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_RefreshSnapshot(); });
 }
 
+static void PiPSub_OverlaySetText(NSString *text);
 static void PiPSub_StartRefreshTimer(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_StartRefreshTimer(); });
@@ -364,6 +366,7 @@ static void PiPSub_StopRefreshTimer(void) {
     }
     [PiPSub_RefreshTimer invalidate];
     PiPSub_RefreshTimer = nil;
+    PiPSub_OverlaySetText(@"");
 }
 
 static NSString *PiPSub_CaptionTextForTime(CFTimeInterval t) {
@@ -732,6 +735,7 @@ static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBu
 // lazily on the first layer enqueue, in case the class is not registered
 // yet at load time.
 static void PiPSub_InstallHAMHooks(void);
+static void PiPSub_InstallOverlayHooks(void);
 static IMP PiPSub_OrigRendererEnqueue = NULL;
 static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
     CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES, (__bridge const void *)self);
@@ -750,6 +754,7 @@ static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBu
 }
 static void PiPSub_InstallRendererHook(void) {
     PiPSub_InstallHAMHooks();
+    PiPSub_InstallOverlayHooks();
     Class cls = NSClassFromString(@"AVSampleBufferVideoRenderer");
     if (!cls) {
         PiPSub_Log(@"renderer hook: class not found");
@@ -904,6 +909,108 @@ static void PiPSub_InstallHAMSBDLHook(void) {
     PiPSub_Log(@"ham sbdl probe: HAMSBDL enqueueSampleBuffer: hooked");
 }
 
+// PiP overlay experiment (0.1.10): burn-in is impossible while every
+// frame path is compressed, so try a caption layer on top of the video
+// layer instead. Capture the HAMSBDL display layer via the rendering
+// view's -displayLayer, add a CATextLayer sublayer, update its string
+// from the caption snapshot while PiP is active, and swap PiP's content
+// source from the renderer feed to the display-layer feed in
+// -newContentSource. Whether the system PiP window composites sublayers
+// of a display-layer content source is unknown — the log lines below
+// show whether the swap happened; the PiP window itself is the verdict.
+static CALayer *PiPSub_OverlayHostLayer;
+static CATextLayer *PiPSub_OverlayTextLayer;
+static NSString *PiPSub_OverlayLastText;
+static void PiPSub_OverlaySetText(NSString *text) {
+    if (!PiPSub_OverlayTextLayer) return;
+    if (!text) text = @"";
+    if ([PiPSub_OverlayLastText isEqualToString:text]) return;
+    PiPSub_OverlayLastText = [text copy];
+    PiPSub_OverlayTextLayer.string = text;
+    PiPSub_Log(@"overlay: text=%@", text.length > 40 ? [text substringToIndex:40] : text);
+}
+static void PiPSub_OverlayAttachOnMain(CALayer *host) {
+    if (!host) return;
+    CGRect b = host.bounds;
+    if (PiPSub_OverlayHostLayer == host && PiPSub_OverlayTextLayer) {
+        if (b.size.width > 0) {
+            PiPSub_OverlayTextLayer.frame = CGRectMake(b.size.width * 0.06, b.size.height * 0.78, b.size.width * 0.88, b.size.height * 0.18);
+        }
+        return;
+    }
+    [PiPSub_OverlayTextLayer removeFromSuperlayer];
+    PiPSub_OverlayTextLayer = nil;
+    PiPSub_OverlayHostLayer = host;
+    PiPSub_OverlayLastText = nil;
+    CATextLayer *tl = [CATextLayer layer];
+    tl.contentsScale = [UIScreen mainScreen].scale;
+    tl.fontSize = 20;
+    tl.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:20];
+    tl.foregroundColor = [UIColor whiteColor].CGColor;
+    tl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55].CGColor;
+    tl.alignmentMode = kCAAlignmentCenter;
+    tl.wrapped = YES;
+    tl.truncationMode = kCATruncationNone;
+    tl.string = @"";
+    if (b.size.width > 0) {
+        tl.frame = CGRectMake(b.size.width * 0.06, b.size.height * 0.78, b.size.width * 0.88, b.size.height * 0.18);
+    }
+    [host addSublayer:tl];
+    PiPSub_OverlayTextLayer = tl;
+    PiPSub_Log(@"overlay: attached to %@ bounds=%@ pipActive=%d", NSStringFromClass([host class]), NSStringFromCGRect(b), PiPSub_PiPActive ? 1 : 0);
+}
+static IMP PiPSub_OrigDisplayLayer = NULL;
+static id PiPSub_DisplayLayer(id self, SEL _cmd) {
+    typedef id (*PiPSub_DisplayLayerFn)(id, SEL);
+    PiPSub_DisplayLayerFn orig = (PiPSub_DisplayLayerFn)PiPSub_OrigDisplayLayer;
+    id layer = orig ? orig(self, _cmd) : nil;
+    if (layer) {
+        CALayer *host = (CALayer *)layer;
+        dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_OverlayAttachOnMain(host); });
+    }
+    return layer;
+}
+static NSMutableDictionary *PiPSub_NewContentSourceOrigs;
+static id PiPSub_NewContentSource(id self, SEL _cmd) {
+    IMP origImp = (IMP)[PiPSub_NewContentSourceOrigs[NSStringFromClass([self class])] pointerValue];
+    typedef id (*PiPSub_NewContentSourceFn)(id, SEL);
+    PiPSub_NewContentSourceFn orig = (PiPSub_NewContentSourceFn)origImp;
+    id result = orig ? orig(self, _cmd) : nil;
+    PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
+    if (PiPSub_OverlayHostLayer) {
+        AVPictureInPictureControllerContentSource *src = [AVPictureInPictureControllerContentSource contentSourceWithSampleBufferDisplayLayer:(AVSampleBufferDisplayLayer *)PiPSub_OverlayHostLayer];
+        if (src) {
+            PiPSub_Log(@"overlay: content source replaced with display-layer source");
+            return src;
+        }
+        PiPSub_Log(@"overlay: display-layer source creation failed, keeping original");
+    } else {
+        PiPSub_Log(@"overlay: no host layer yet, keeping original content source");
+    }
+    return result;
+}
+static void PiPSub_InstallOverlayHooks(void) {
+    Class viewCls = NSClassFromString(@"HAMSBDLSampleBufferRenderingView");
+    if (viewCls) {
+        Method m = class_getInstanceMethod(viewCls, @selector(displayLayer));
+        if (m && !PiPSub_OrigDisplayLayer) {
+            PiPSub_OrigDisplayLayer = method_getImplementation(m);
+            method_setImplementation(m, (IMP)PiPSub_DisplayLayer);
+            PiPSub_Log(@"overlay: displayLayer hooked");
+        }
+    }
+    if (!PiPSub_NewContentSourceOrigs) PiPSub_NewContentSourceOrigs = [NSMutableDictionary dictionary];
+    for (NSString *name in @[@"MLPIPController", @"MLPIPControllerImpl"]) {
+        Class cls = NSClassFromString(name);
+        if (!cls) continue;
+        Method m = class_getInstanceMethod(cls, @selector(newContentSource));
+        if (!m || PiPSub_NewContentSourceOrigs[name]) continue;
+        PiPSub_NewContentSourceOrigs[name] = [NSValue valueWithPointer:method_getImplementation(m)];
+        method_setImplementation(m, (IMP)PiPSub_NewContentSource);
+        PiPSub_Log(@"overlay: %@ newContentSource hooked", name);
+    }
+}
+
 // Diagnostic probe (0.1.4): the 0.1.3 on-device log showed PiP starting
 // via the MLPIP delegate but no "caption:" line, which means either the
 // layer enqueue hook never fires (YouTube 21.x may enqueue via the
@@ -952,6 +1059,19 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
                        ib ? 1 : 0, (unsigned long)numSamples, subChars, (unsigned long)dbLen,
                        probeText.length > 0 ? [probeText substringToIndex:MIN(40, probeText.length)] : @"(none)",
                        (unsigned long)snap.count, firstStart, lastEnd);
+        }
+    }
+    // Overlay experiment: feed the caption layer from the PiP feed's PTS,
+    // throttled to ~4 updates/second, on the main queue.
+    if (isRenderer && sampleBuffer) {
+        static NSTimeInterval lastOverlayUpdate = 0;
+        CMTime overlayPts = CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer);
+        double overlaySec = CMTIME_IS_VALID(overlayPts) ? CMTimeGetSeconds(overlayPts) : -1;
+        NSTimeInterval overlayNow = [NSDate timeIntervalSinceReferenceDate];
+        if (overlaySec >= 0 && overlayNow - lastOverlayUpdate >= 0.25) {
+            lastOverlayUpdate = overlayNow;
+            NSString *overlayText = PiPSub_CaptionTextForTime(overlaySec);
+            dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_OverlaySetText(overlayText); });
         }
     }
     CMSampleBufferRef burned = NULL;
