@@ -29,8 +29,28 @@ on top of a stock YouPiP would run YouPiP's hooks twice.
 
 The toggle defaults to on; there is no Settings UI in this standalone
 build. Remove the dylib from the folder (or clear the Tweak Folder) to
-disable it. Diagnostic lines (`[PiPSubtitles] loaded / PiP started /
-caption: ...`) are logged once per event for the first on-device test.
+disable it.
+
+## Diagnostics (file log)
+
+`NSLog` is invisible on device without a Mac attached, so the dylib also
+appends one line per event to `Documents/PiPSubtitles-log.txt` inside the
+guest app's container:
+
+- `=== launch === loaded (standalone)` — the dylib loaded at all.
+- `caption controller noted: ...` — a caption view controller was seen.
+- `snapshot: N captions, fallback: ...` — what the caption snapshot held
+  (logged only when it changes).
+- `PiP started (legacy=0/1)` — PiP began.
+- `caption: ...` — a caption was actually burned into a PiP frame.
+
+To read it: in LiveContainer, hold the YouTube card → Settings →
+Container → tap the container → "Open Data Folder", then open
+`Documents/PiPSubtitles-log.txt` and paste its contents back. If the file
+does not exist after launching YouTube, the dylib never loaded. If it
+exists but has no `caption:` line, the snapshot was empty or the frame
+hook never fired. The same lines are still sent to `NSLog` for Mac
+Console users.
 
 ## Status
 

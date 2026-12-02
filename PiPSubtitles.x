@@ -77,6 +77,49 @@ BOOL PiPSubtitlesEnabled() {
     return [[NSUserDefaults standardUserDefaults] boolForKey:PiPSubtitlesKey];
 }
 
+// ------------------------------------------------------------ file logging ---
+
+// NSLog alone is invisible on device without a Mac attached (and LiveContainer
+// may not expose guest NSLog at all), so diagnostics are also appended to a
+// plain file the user can open from LiveContainer's data folder:
+//   Documents/PiPSubtitles-log.txt  (inside the guest app's container)
+// One line per event only — never per frame — so the file stays small.
+// Writes are serialised on a dedicated lock; failures are silent, because
+// logging must never break playback.
+static NSString *PiPSub_LogPath(void) {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docs = dirs.firstObject;
+    if (!docs.length) docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    return [docs stringByAppendingPathComponent:@"PiPSubtitles-log.txt"];
+}
+
+static void PiPSub_Log(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    if (!msg.length) return;
+    NSLog(@"[PiPSubtitles] %@", msg);
+    static NSObject *PiPSub_LogLock;
+    static dispatch_once_t PiPSub_LogOnce;
+    dispatch_once(&PiPSub_LogOnce, ^{ PiPSub_LogLock = [[NSObject alloc] init]; });
+    @synchronized (PiPSub_LogLock) {
+        @try {
+            NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+            NSString *path = PiPSub_LogPath();
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if (![fm fileExistsAtPath:path]) {
+                [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            } else {
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+                [fh seekToEndOfFile];
+                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            }
+        } @catch (id ex) { /* logging must never throw */ }
+    }
+}
+
 // ---------------------------------------------------------------- state ---
 
 static volatile BOOL PiPSub_PiPActive = NO;
@@ -199,14 +242,22 @@ static void PiPSub_RefreshSnapshot(void) {
             if (joined.length > 0) visibleText = [joined copy];
         }
     } @catch (id ex) { visibleText = nil; }
+    // Log only when the snapshot changes, never on every refresh tick.
+    NSString *fallback = visibleText.length > 0 ? visibleText : labelText;
+    static NSInteger PiPSub_LastLoggedCount = -1;
+    static NSString *PiPSub_LastLoggedFallback;
     @synchronized (PiPSub_Lock) {
         PiPSub_Snapshot = [snapshot copy];
-        NSString *fallback = visibleText.length > 0 ? visibleText : labelText;
         if (fallback.length > 0) {
             PiPSub_FallbackText = fallback;
             PiPSub_FallbackAt = [NSDate timeIntervalSinceReferenceDate];
         }
         PiPSub_LastRefresh = [NSDate timeIntervalSinceReferenceDate];
+    }
+    if ((NSInteger)snapshot.count != PiPSub_LastLoggedCount || ![fallback isEqualToString:PiPSub_LastLoggedFallback]) {
+        PiPSub_LastLoggedCount = (NSInteger)snapshot.count;
+        PiPSub_LastLoggedFallback = [fallback copy];
+        PiPSub_Log(@"snapshot: %lu captions, fallback: %@", (unsigned long)snapshot.count, fallback.length > 0 ? fallback : @"(none)");
     }
 }
 
@@ -226,6 +277,7 @@ static void PiPSub_NoteCaptionController(id vc) {
             PiPSub_CaptionVC = vc;
             PiPSub_Snapshot = nil;
             PiPSub_FallbackText = nil;
+            PiPSub_Log(@"caption controller noted: %@", NSStringFromClass([vc class]));
         }
     }
     if ([NSThread isMainThread]) PiPSub_RefreshSnapshot();
@@ -435,7 +487,7 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
     static NSString *PiPSub_LastLoggedText;
     if (![text isEqualToString:PiPSub_LastLoggedText]) {
         PiPSub_LastLoggedText = [text copy];
-        NSLog(@"[PiPSubtitles] caption: %@", text);
+        PiPSub_Log(@"caption: %@", text);
     }
 
     OSType pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer);
@@ -584,7 +636,7 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
 - (void)startPictureInPicture {
     %orig;
     PiPSub_PiPActive = YES;
-    NSLog(@"[PiPSubtitles] PiP started");
+    PiPSub_Log(@"PiP started (legacy=%d)", LegacyPiP() ? 1 : 0);
     PiPSub_StartRefreshTimer();
 }
 
@@ -631,6 +683,15 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
         PiPSubtitlesKey: @YES,
     }];
     // Diagnostic only (first on-device test): confirms the dylib loaded.
-    NSLog(@"[PiPSubtitles] loaded (standalone)");
+    // Keep the log file bounded: a fresh launch truncates a >512 KB file,
+    // then appends a separator so runs stay separable in one file.
+    @try {
+        NSString *path = PiPSub_LogPath();
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        if ([attrs[NSFileSize] unsignedLongLongValue] > 512 * 1024) {
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        }
+    } @catch (id ex) {}
+    PiPSub_Log(@"=== launch === loaded (standalone), log: %@", PiPSub_LogPath());
     %init(PiPSubtitles);
 }
