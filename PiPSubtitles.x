@@ -933,7 +933,6 @@ static void PiPSub_TrySwapContentSource(void) {
         PiPSub_Log(@"overlay: contentSource not settable on %@", NSStringFromClass([pip class]));
         return;
     }
-    SEL sel = NSSelectorFromString(@"contentSourceWithSampleBufferDisplayLayer:");
     unsigned int methodCount = 0;
     Method *classMethods = class_copyMethodList(object_getClass([AVPictureInPictureControllerContentSource class]), &methodCount);
     for (unsigned int i = 0; i < methodCount && i < 40; i++) {
