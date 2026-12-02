@@ -311,7 +311,7 @@ static void PiPSub_RefreshSnapshot(void) {
         }
         PiPSub_LastRefresh = [NSDate timeIntervalSinceReferenceDate];
     }
-    if ((NSInteger)snapshot.count != PiPSub_LastLoggedCount || ![fallback isEqualToString:PiPSub_LastLoggedFallback]) {
+    if ((NSInteger)snapshot.count != PiPSub_LastLoggedCount || ![(fallback ?: @"") isEqualToString:(PiPSub_LastLoggedFallback ?: @"")]) {
         PiPSub_LastLoggedCount = (NSInteger)snapshot.count;
         PiPSub_LastLoggedFallback = [fallback copy];
         PiPSub_Log(@"snapshot: %lu captions, %lu cues, fallback: %@", (unsigned long)rawCaptionCount, (unsigned long)snapshot.count, fallback.length > 0 ? fallback : @"(none)");
@@ -681,17 +681,68 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
 
 // ----------------------------------------------------------------- hooks ---
 
+// Diagnostic probe (0.1.4): the 0.1.3 on-device log showed PiP starting
+// via the MLPIP delegate but no "caption:" line, which means either the
+// layer enqueue hook never fires (YouTube 21.x may enqueue via the
+// renderer's path instead) or the caption lookup misses every frame PTS.
+// This helper logs sampled enqueues from both the layer and the renderer
+// hooks so the next log shows which path fires, the frame PTS, the pixel
+// format, and whether a cue was found for that PTS. It returns a burned
+// buffer or NULL to pass the original through, exactly as before.
+static NSUInteger PiPSub_ProbeLayerCount;
+static NSUInteger PiPSub_ProbeRendererCount;
+static NSTimeInterval PiPSub_ProbeLastLog;
+static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer) {
+    if (!PiPSubtitlesEnabled() || !PiPSub_PiPActive || LegacyPiP()) return NULL;
+    if (sampleBuffer) {
+        NSUInteger *countPtr = isRenderer ? &PiPSub_ProbeRendererCount : &PiPSub_ProbeLayerCount;
+        (*countPtr)++;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (*countPtr <= 5 || *countPtr % 60 == 0 || now - PiPSub_ProbeLastLog >= 5.0) {
+            PiPSub_ProbeLastLog = now;
+            CMTime pts = CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer);
+            double ptsSec = CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : -1;
+            CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sampleBuffer);
+            OSType fmt = ib ? CVPixelBufferGetPixelFormatType(ib) : 0;
+            NSString *probeText = PiPSub_CaptionTextForTime(ptsSec);
+            NSArray<NSDictionary *> *snap = nil;
+            @synchronized (PiPSub_Lock) { snap = PiPSub_Snapshot; }
+            double firstStart = -1, lastEnd = -1;
+            if (snap.count > 0) {
+                firstStart = [snap.firstObject[@"start"] doubleValue];
+                lastEnd = [snap.lastObject[@"end"] doubleValue];
+            }
+            PiPSub_Log(@"enqueue probe [%@ #%lu]: pts=%.2f fmt=%08x text=%@ cues=%lu range=%.1f-%.1f",
+                       isRenderer ? @"renderer" : @"layer", (unsigned long)*countPtr, ptsSec, (unsigned)fmt,
+                       probeText.length > 0 ? [probeText substringToIndex:MIN(40, probeText.length)] : @"(none)",
+                       (unsigned long)snap.count, firstStart, lastEnd);
+        }
+    }
+    CMSampleBufferRef burned = NULL;
+    @try { burned = PiPSub_BurnCaption(sampleBuffer); } @catch (id ex) { burned = NULL; }
+    return burned;
+}
+
 %group PiPSubtitles
 
 %hook AVSampleBufferDisplayLayer
 
 - (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    if (!PiPSubtitlesEnabled() || !PiPSub_PiPActive || LegacyPiP()) {
+    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, NO);
+    if (burned) {
+        %orig(burned);
+        CFRelease(burned);
+    } else {
         %orig;
-        return;
     }
-    CMSampleBufferRef burned = NULL;
-    @try { burned = PiPSub_BurnCaption(sampleBuffer); } @catch (id ex) { burned = NULL; }
+}
+
+%end
+
+%hook AVSampleBufferVideoRenderer
+
+- (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES);
     if (burned) {
         %orig(burned);
         CFRelease(burned);
