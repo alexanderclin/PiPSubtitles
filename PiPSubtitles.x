@@ -51,6 +51,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <YouTubeHeader/HAMSBDLSampleBufferRenderingView.h>
 #import <YouTubeHeader/MLCaption.h>
