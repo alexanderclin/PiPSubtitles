@@ -692,7 +692,7 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
 static void PiPSub_DumpHAMInfo(void) {
     static dispatch_once_t PiPSub_DumpOnce;
     dispatch_once(&PiPSub_DumpOnce, ^{
-        NSArray<NSString *> *names = @[@"HAMSBDLSampleBufferRenderingView", @"MLHAMSBDLSampleBufferRenderingView", @"HAMSampleBuffer", @"HAMFrameSource"];
+        NSArray<NSString *> *names = @[@"HAMSBDLSampleBufferRenderingView", @"MLHAMSBDLSampleBufferRenderingView", @"HAMSampleBuffer", @"HAMFrameSource", @"HAMSBDL", @"HAMSampleBufferDisplayLayerView"];
         for (NSString *name in names) {
             Class cls = NSClassFromString(name);
             if (!cls) {
@@ -818,6 +818,7 @@ static void PiPSub_HAMFrameSourceProduced(id self, SEL _cmd, id frameSource, id 
     PiPSub_OrigHAMProducedFn orig = (PiPSub_OrigHAMProducedFn)PiPSub_OrigHAMFrameSourceProduced;
     if (orig) orig(self, _cmd, frameSource, hamBuffer);
 }
+static void PiPSub_InstallHAMSBDLHook(void);
 static void PiPSub_InstallHAMHooks(void) {
     Class cls = NSClassFromString(@"HAMSBDLSampleBufferRenderingView");
     if (!cls) {
@@ -840,6 +841,65 @@ static void PiPSub_InstallHAMHooks(void) {
     } else if (!produced) {
         PiPSub_Log(@"ham probe: frameSource:didProduceSampleBuffer: not found");
     }
+    PiPSub_InstallHAMSBDLHook();
+}
+
+// HAMSBDL probe (0.1.7): the 0.1.6 log proved HAMSampleBuffer also wraps
+// compressed AV1 (img=0, sub=av01), so decoding happens downstream inside
+// the HAMSBDL layer itself. HAMSBDL is a custom AVSampleBufferDisplayLayer
+// subclass (ivar _layer on the rendering view); if it overrides
+// enqueueSampleBuffer: without calling super, the superclass %hook never
+// fires — and if it receives decoded buffers, that is the burn-in point.
+// Log-only: the argument may be a CMSampleBufferRef or a HAMSampleBuffer,
+// so distinguish by CF type ID / respondsToSelector before inspecting.
+static IMP PiPSub_OrigHAMSBDLQueue = NULL;
+static NSUInteger PiPSub_HAMSBDLCount;
+static void PiPSub_HAMSBDLProbe(id self, SEL _cmd, const void *arg) {
+    PiPSub_HAMSBDLCount++;
+    if (PiPSub_HAMSBDLCount <= 5 || PiPSub_HAMSBDLCount % 60 == 0) {
+        CMSampleBufferRef sb = NULL;
+        const char *kind = "?";
+        if (arg && CFGetTypeID(arg) == CMSampleBufferGetTypeID()) {
+            sb = (CMSampleBufferRef)arg;
+            kind = "CMSampleBuffer";
+        } else if (arg && [(__bridge id)arg respondsToSelector:@selector(sampleBuffer)]) {
+            sb = ((CMSampleBufferRef (*)(id, SEL))objc_msgSend)((__bridge id)arg, @selector(sampleBuffer));
+            kind = "HAMSampleBuffer";
+        }
+        if (sb) {
+            CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sb);
+            OSType fmt = ib ? CVPixelBufferGetPixelFormatType(ib) : 0;
+            CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+            OSType sub = fd ? CMFormatDescriptionGetMediaSubType(fd) : 0;
+            char subChars[5] = {(char)((sub >> 24) & 0xFF), (char)((sub >> 16) & 0xFF), (char)((sub >> 8) & 0xFF), (char)(sub & 0xFF), 0};
+            CMTime pts = CMSampleBufferGetOutputPresentationTimeStamp(sb);
+            PiPSub_Log(@"ham sbdl probe [#%lu]: kind=%s img=%d fmt=%08x sub=%s pts=%.2f samples=%lu",
+                       (unsigned long)PiPSub_HAMSBDLCount, kind, ib ? 1 : 0, (unsigned)fmt, subChars,
+                       CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : -1,
+                       (unsigned long)CMSampleBufferGetNumSamples(sb));
+        } else {
+            PiPSub_Log(@"ham sbdl probe [#%lu]: arg=%p kind=%s (no sample buffer)", (unsigned long)PiPSub_HAMSBDLCount, arg, kind);
+        }
+    }
+    typedef void (*PiPSub_OrigHAMSBDLFn)(id, SEL, const void *);
+    PiPSub_OrigHAMSBDLFn orig = (PiPSub_OrigHAMSBDLFn)PiPSub_OrigHAMSBDLQueue;
+    if (orig) orig(self, _cmd, arg);
+}
+static void PiPSub_InstallHAMSBDLHook(void) {
+    Class cls = NSClassFromString(@"HAMSBDL");
+    if (!cls) {
+        PiPSub_Log(@"ham sbdl probe: HAMSBDL class not found");
+        return;
+    }
+    Method method = class_getInstanceMethod(cls, @selector(enqueueSampleBuffer:));
+    if (!method) {
+        PiPSub_Log(@"ham sbdl probe: enqueueSampleBuffer: not found on HAMSBDL");
+        return;
+    }
+    if (PiPSub_OrigHAMSBDLQueue) return;
+    PiPSub_OrigHAMSBDLQueue = method_getImplementation(method);
+    method_setImplementation(method, (IMP)PiPSub_HAMSBDLProbe);
+    PiPSub_Log(@"ham sbdl probe: HAMSBDL enqueueSampleBuffer: hooked");
 }
 
 // Diagnostic probe (0.1.4): the 0.1.3 on-device log showed PiP starting
