@@ -728,6 +728,7 @@ static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBu
 // installs only when the class exists. The install is also attempted
 // lazily on the first layer enqueue, in case the class is not registered
 // yet at load time.
+static void PiPSub_InstallHAMHooks(void);
 static IMP PiPSub_OrigRendererEnqueue = NULL;
 static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
     CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES, (__bridge const void *)self);
@@ -745,6 +746,7 @@ static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBu
     }
 }
 static void PiPSub_InstallRendererHook(void) {
+    PiPSub_InstallHAMHooks();
     Class cls = NSClassFromString(@"AVSampleBufferVideoRenderer");
     if (!cls) {
         PiPSub_Log(@"renderer hook: class not found");
@@ -759,6 +761,84 @@ static void PiPSub_InstallRendererHook(void) {
     PiPSub_OrigRendererEnqueue = method_getImplementation(method);
     method_setImplementation(method, (IMP)PiPSub_RendererEnqueue);
     PiPSub_Log(@"renderer hook installed");
+}
+
+// HAM path probe (0.1.6): the 0.1.5 log proved the renderer buffers are
+// compressed AV1 (sub=av01, img=0, multi-sample, tens of KB) and dumped
+// the HAM classes. HAMSBDLSampleBufferRenderingView -enqueueSampleBuffer:
+// takes one object (a HAMSampleBuffer), and
+// -frameSource:didProduceSampleBuffer: takes the frame source plus the
+// HAMSampleBuffer. If the decoded frames flow through either of those
+// during PiP, the HAMSampleBuffer's -sampleBuffer should carry an image
+// buffer we can burn into. Log-only: both swizzles pass through untouched.
+static IMP PiPSub_OrigHAMEnqueue = NULL;
+static IMP PiPSub_OrigHAMFrameSourceProduced = NULL;
+static NSUInteger PiPSub_HAMEnqueueCount;
+static NSUInteger PiPSub_HAMFrameSourceCount;
+static void PiPSub_LogHAMProbe(NSString *label, id ham) {
+    if (!ham || ![ham respondsToSelector:@selector(sampleBuffer)]) {
+        PiPSub_Log(@"ham probe [%@]: %@ (no sampleBuffer)", label, NSStringFromClass([ham class]));
+        return;
+    }
+    CMSampleBufferRef sb = ((CMSampleBufferRef (*)(id, SEL))objc_msgSend)(ham, @selector(sampleBuffer));
+    if (!sb) {
+        PiPSub_Log(@"ham probe [%@]: %@ sb=NULL", label, NSStringFromClass([ham class]));
+        return;
+    }
+    CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sb);
+    OSType fmt = ib ? CVPixelBufferGetPixelFormatType(ib) : 0;
+    CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+    OSType sub = fd ? CMFormatDescriptionGetMediaSubType(fd) : 0;
+    char subChars[5] = {(char)((sub >> 24) & 0xFF), (char)((sub >> 16) & 0xFF), (char)((sub >> 8) & 0xFF), (char)(sub & 0xFF), 0};
+    double ptsSec = -1;
+    if ([ham respondsToSelector:@selector(presentationTime)]) {
+        CMTime pts = ((CMTime (*)(id, SEL))objc_msgSend)(ham, @selector(presentationTime));
+        ptsSec = CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : -1;
+    }
+    PiPSub_Log(@"ham probe [%@]: %@ img=%d fmt=%08x sub=%s pts=%.2f samples=%lu", label,
+               NSStringFromClass([ham class]), ib ? 1 : 0, (unsigned)fmt, subChars, ptsSec,
+               (unsigned long)CMSampleBufferGetNumSamples(sb));
+}
+static void PiPSub_HAMEnqueue(id self, SEL _cmd, id hamBuffer) {
+    PiPSub_HAMEnqueueCount++;
+    if (PiPSub_HAMEnqueueCount <= 5 || PiPSub_HAMEnqueueCount % 60 == 0) {
+        PiPSub_LogHAMProbe([NSString stringWithFormat:@"enqueue #%lu", (unsigned long)PiPSub_HAMEnqueueCount], hamBuffer);
+    }
+    typedef void (*PiPSub_OrigHAMEnqueueFn)(id, SEL, id);
+    PiPSub_OrigHAMEnqueueFn orig = (PiPSub_OrigHAMEnqueueFn)PiPSub_OrigHAMEnqueue;
+    if (orig) orig(self, _cmd, hamBuffer);
+}
+static void PiPSub_HAMFrameSourceProduced(id self, SEL _cmd, id frameSource, id hamBuffer) {
+    PiPSub_HAMFrameSourceCount++;
+    if (PiPSub_HAMFrameSourceCount <= 5 || PiPSub_HAMFrameSourceCount % 60 == 0) {
+        PiPSub_LogHAMProbe([NSString stringWithFormat:@"frameSource #%lu", (unsigned long)PiPSub_HAMFrameSourceCount], hamBuffer);
+    }
+    typedef void (*PiPSub_OrigHAMProducedFn)(id, SEL, id, id);
+    PiPSub_OrigHAMProducedFn orig = (PiPSub_OrigHAMProducedFn)PiPSub_OrigHAMFrameSourceProduced;
+    if (orig) orig(self, _cmd, frameSource, hamBuffer);
+}
+static void PiPSub_InstallHAMHooks(void) {
+    Class cls = NSClassFromString(@"HAMSBDLSampleBufferRenderingView");
+    if (!cls) {
+        PiPSub_Log(@"ham probe: HAMSBDLSampleBufferRenderingView not found");
+        return;
+    }
+    Method enqueue = class_getInstanceMethod(cls, @selector(enqueueSampleBuffer:));
+    if (enqueue && !PiPSub_OrigHAMEnqueue) {
+        PiPSub_OrigHAMEnqueue = method_getImplementation(enqueue);
+        method_setImplementation(enqueue, (IMP)PiPSub_HAMEnqueue);
+        PiPSub_Log(@"ham probe: enqueueSampleBuffer: hooked");
+    } else if (!enqueue) {
+        PiPSub_Log(@"ham probe: enqueueSampleBuffer: not found");
+    }
+    Method produced = class_getInstanceMethod(cls, @selector(frameSource:didProduceSampleBuffer:));
+    if (produced && !PiPSub_OrigHAMFrameSourceProduced) {
+        PiPSub_OrigHAMFrameSourceProduced = method_getImplementation(produced);
+        method_setImplementation(produced, (IMP)PiPSub_HAMFrameSourceProduced);
+        PiPSub_Log(@"ham probe: frameSource:didProduceSampleBuffer: hooked");
+    } else if (!produced) {
+        PiPSub_Log(@"ham probe: frameSource:didProduceSampleBuffer: not found");
+    }
 }
 
 // Diagnostic probe (0.1.4): the 0.1.3 on-device log showed PiP starting
