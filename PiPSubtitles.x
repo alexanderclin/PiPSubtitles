@@ -366,6 +366,7 @@ static void PiPSub_StopRefreshTimer(void) {
     }
     [PiPSub_RefreshTimer invalidate];
     PiPSub_RefreshTimer = nil;
+    PiPSub_TriedSwap = NO;
     PiPSub_OverlaySetText(@"");
 }
 
@@ -921,8 +922,39 @@ static void PiPSub_InstallHAMSBDLHook(void) {
 static CALayer *PiPSub_OverlayHostLayer;
 static CATextLayer *PiPSub_OverlayTextLayer;
 static NSString *PiPSub_OverlayLastText;
+static __weak AVPictureInPictureController *PiPSub_PiPController;
+static BOOL PiPSub_TriedSwap;
+static void PiPSub_TrySwapContentSource(void) {
+    if (PiPSub_TriedSwap) return;
+    AVPictureInPictureController *pip = PiPSub_PiPController;
+    if (!pip || !PiPSub_OverlayHostLayer) return;
+    PiPSub_TriedSwap = YES;
+    if (![pip respondsToSelector:@selector(setContentSource:)]) {
+        PiPSub_Log(@"overlay: contentSource not settable on %@", NSStringFromClass([pip class]));
+        return;
+    }
+    SEL sel = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:");
+    id overlayAlloc = [AVPictureInPictureControllerContentSource alloc];
+    if (![overlayAlloc respondsToSelector:sel]) {
+        PiPSub_Log(@"overlay: initWithSampleBufferDisplayLayer: not available at runtime");
+        return;
+    }
+    id src = ((id (*)(id, SEL, id))objc_msgSend)(overlayAlloc, sel, (id)PiPSub_OverlayHostLayer);
+    if (!src) {
+        PiPSub_Log(@"overlay: display-layer source creation failed on swap");
+        return;
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(pip, @selector(setContentSource:), src);
+    PiPSub_Log(@"overlay: content source swapped on PiP controller");
+}
 static void PiPSub_OverlaySetText(NSString *text) {
     if (!PiPSub_OverlayTextLayer) return;
+    if (PiPSub_OverlayHostLayer) {
+        CGRect b = PiPSub_OverlayHostLayer.bounds;
+        if (b.size.width > 0) {
+            PiPSub_OverlayTextLayer.frame = CGRectMake(b.size.width * 0.06, b.size.height * 0.78, b.size.width * 0.88, b.size.height * 0.18);
+        }
+    }
     if (!text) text = @"";
     if ([PiPSub_OverlayLastText isEqualToString:text]) return;
     PiPSub_OverlayLastText = [text copy];
@@ -942,6 +974,7 @@ static void PiPSub_OverlayAttachOnMain(CALayer *host) {
     PiPSub_OverlayTextLayer = nil;
     PiPSub_OverlayHostLayer = host;
     PiPSub_OverlayLastText = nil;
+    PiPSub_TriedSwap = NO;
     CATextLayer *tl = [CATextLayer layer];
     tl.contentsScale = [UIScreen mainScreen].scale;
     tl.fontSize = 20;
@@ -958,6 +991,7 @@ static void PiPSub_OverlayAttachOnMain(CALayer *host) {
     [host addSublayer:tl];
     PiPSub_OverlayTextLayer = tl;
     PiPSub_Log(@"overlay: attached to %@ bounds=%@ pipActive=%d", NSStringFromClass([host class]), NSStringFromCGRect(b), PiPSub_PiPActive ? 1 : 0);
+    PiPSub_TrySwapContentSource();
 }
 static IMP PiPSub_OrigDisplayLayer = NULL;
 static id PiPSub_DisplayLayer(id self, SEL _cmd) {
@@ -1111,6 +1145,8 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 - (void)startPictureInPicture {
     %orig;
     PiPSub_PiPActive = YES;
+    PiPSub_PiPController = self;
+    PiPSub_TrySwapContentSource();
     PiPSub_Log(@"PiP started (via startPictureInPicture, legacy=%d)", LegacyPiP() ? 1 : 0);
     PiPSub_StartRefreshTimer();
 }
@@ -1118,6 +1154,8 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 - (void)startPictureInPictureWithCompletionHandler:(void (^)(NSError *error))completionHandler {
     %orig;
     PiPSub_PiPActive = YES;
+    PiPSub_PiPController = self;
+    PiPSub_TrySwapContentSource();
     PiPSub_Log(@"PiP started (via startWithCompletionHandler, legacy=%d)", LegacyPiP() ? 1 : 0);
     PiPSub_StartRefreshTimer();
 }
@@ -1148,6 +1186,8 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
     %orig;
     PiPSub_PiPActive = YES;
+    PiPSub_PiPController = pictureInPictureController;
+    PiPSub_TrySwapContentSource();
     PiPSub_Log(@"PiP started (via MLPIPControllerImpl delegate, legacy=%d)", LegacyPiP() ? 1 : 0);
     PiPSub_StartRefreshTimer();
 }
@@ -1175,6 +1215,8 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
     %orig;
     PiPSub_PiPActive = YES;
+    PiPSub_PiPController = pictureInPictureController;
+    PiPSub_TrySwapContentSource();
     PiPSub_Log(@"PiP started (via MLPIPController delegate, legacy=%d)", LegacyPiP() ? 1 : 0);
     PiPSub_StartRefreshTimer();
 }
