@@ -1,0 +1,92 @@
+name: Build PiPSubtitles dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'PiPSubtitles.x'
+      - 'Header.h'
+      - 'Makefile'
+      - 'control'
+      - 'PiPSubtitles.plist'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install ldid dpkg
+
+      - name: Setup Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "${{ github.workspace }}/theos"
+          echo "THEOS=${{ github.workspace }}/theos" >> "$GITHUB_ENV"
+
+      - name: Install theos-jailed
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          git clone --depth=1 https://github.com/qnblackcat/theos-jailed.git "${{ github.workspace }}/theos-jailed"
+          "${{ github.workspace }}/theos-jailed/install"
+
+      - name: Clone YouTubeHeader
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          git clone --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
+
+      - name: Build package
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Collect dylib
+        run: |
+          set -e
+          ls -la packages/
+          mkdir -p debout out
+          dpkg-deb -x packages/*.deb debout/
+          find debout -name '*.dylib'
+          DYLIB="$(find debout -name 'PiPSubtitles.dylib' | head -n 1)"
+          test -n "$DYLIB"
+          echo "=== otool -L (as packaged) ==="
+          otool -L "$DYLIB"
+          # Safety net: theos-jailed should already have repointed
+          # CydiaSubstrate to @rpath. If it still links the jailbreak
+          # path, repoint it (LiveContainer/TweakLoader provides it
+          # via @rpath) and re-sign, since LiveContainer re-signs on
+          # import anyway.
+          if otool -L "$DYLIB" | grep -q '/Library/Frameworks/CydiaSubstrate'; then
+            install_name_tool -change /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate @rpath/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
+            ldid -S "$DYLIB" || true
+            echo "repointed CydiaSubstrate to @rpath"
+          fi
+          echo "=== otool -L (final) ==="
+          otool -L "$DYLIB"
+          cp "$DYLIB" out/PiPSubtitles.dylib
+          cp PiPSubtitles.plist out/ 2>/dev/null || true
+          ls -la out/
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiPSubtitles-dylib
+          path: out/
+          if-no-files-found: error
+
+      # Actions artifact downloads are egress-limited on this account, so
+      # also publish the dylib as a release asset, which downloads freely.
+      - name: Publish dylib to livecontainer-build release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view livecontainer-build >/dev/null 2>&1 || gh release create livecontainer-build --prerelease --title "LiveContainer build (CI)" --notes "Automated jailed Theos build of the standalone PiPSubtitles dylib. Untested on device; requires YouPiP underneath."
+          gh release upload livecontainer-build out/PiPSubtitles.dylib out/PiPSubtitles.plist --clobber

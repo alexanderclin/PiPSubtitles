@@ -1,0 +1,16 @@
+ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
+	TARGET = iphone:clang:latest:15.0
+else
+	TARGET = iphone:clang:latest:15.0
+endif
+ARCHS = arm64 arm64e
+INSTALL_TARGET_PROCESSES = YouTube
+
+include $(THEOS)/makefiles/common.mk
+
+TWEAK_NAME = PiPSubtitles
+$(TWEAK_NAME)_FILES = PiPSubtitles.x
+$(TWEAK_NAME)_CFLAGS = -fobjc-arc
+$(TWEAK_NAME)_FRAMEWORKS = AVFoundation AVKit UIKit CoreGraphics CoreMedia CoreVideo
+
+include $(THEOS_MAKE_PATH)/tweak.mk

@@ -1,0 +1,9 @@
+Package: com.alexanderclin.pipsubtitles
+Name: PiPSubtitles
+Depends: mobilesubstrate, firmware (>= 15.0)
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: Burn YouTube captions into Picture-in-Picture frames. Requires YouPiP underneath to enable PiP.
+Maintainer: Alexander Lin
+Author: Alexander Lin
+Section: Tweaks
