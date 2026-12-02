@@ -173,6 +173,74 @@ static NSString *PiPSub_ScanLabelText(UIView *view, NSInteger depth) {
     return best;
 }
 
+static NSArray<NSDictionary *> *PiPSub_GroupCaptionsIntoCues(NSArray<NSDictionary *> *sorted, MLFormat3Captions *captions) {
+    // The captions tree is word-level: the on-device log showed 35,465
+    // entries for one video, while _visibleCaptions held ~a dozen words
+    // for the line on screen. Burning one tree entry per frame would show
+    // a single flashing word. MLFormat3Captions' own `windows` tree is
+    // YouTube's grouping of those words into display cues, so merge each
+    // caption into the first window (by start order) containing its start.
+    // Returns nil when windows are unavailable or grouping merges nothing,
+    // in which case the caller keeps the ungrouped snapshot.
+    if (!captions || sorted.count < 2) return nil;
+    NSMutableArray<NSDictionary *> *windows = [NSMutableArray array];
+    @try {
+        YTIntervalTree *tree = [captions windows];
+        if (tree) {
+            [tree enumerateAllIntervalsWithBlock:^(YTInterval *interval) {
+                CGFloat s = 0, e = 0;
+                @try { s = [interval start]; e = [interval stop]; } @catch (id ex) {}
+                if (e > s) [windows addObject:@{@"start": @(s), @"end": @(e)}];
+            }];
+        }
+        if (windows.count == 0) {
+            YTIntervalTree *implicit = [captions implicitWindows];
+            if (implicit) {
+                [implicit enumerateAllIntervalsWithBlock:^(YTInterval *interval) {
+                    CGFloat s = 0, e = 0;
+                    @try { s = [interval start]; e = [interval stop]; } @catch (id ex) {}
+                    if (e > s) [windows addObject:@{@"start": @(s), @"end": @(e)}];
+                }];
+            }
+        }
+    } @catch (id ex) { return nil; }
+    if (windows.count == 0) return nil;
+    [windows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"start"] compare:b[@"start"]];
+    }];
+    NSMutableArray<NSDictionary *> *cues = [NSMutableArray array];
+    NSMutableString *acc = nil;
+    NSInteger accWindow = -1;
+    NSUInteger wi = 0;
+    for (NSDictionary *entry in sorted) {
+        CGFloat capStart = [entry[@"start"] doubleValue];
+        while (wi < windows.count && [windows[wi][@"end"] doubleValue] <= capStart) wi++;
+        BOOL inWindow = (wi < windows.count && capStart >= [windows[wi][@"start"] doubleValue] && capStart < [windows[wi][@"end"] doubleValue]);
+        if (inWindow && (NSInteger)wi == accWindow) {
+            if (acc.length > 0) [acc appendString:@" "];
+            [acc appendString:entry[@"text"]];
+        } else if (inWindow) {
+            if (acc.length > 0) {
+                [cues addObject:@{@"start": windows[accWindow][@"start"], @"end": windows[accWindow][@"end"], @"text": [acc copy]}];
+            }
+            acc = [NSMutableString stringWithString:entry[@"text"]];
+            accWindow = (NSInteger)wi;
+        } else {
+            if (acc.length > 0) {
+                [cues addObject:@{@"start": windows[accWindow][@"start"], @"end": windows[accWindow][@"end"], @"text": [acc copy]}];
+                acc = nil;
+                accWindow = -1;
+            }
+            [cues addObject:entry];
+        }
+    }
+    if (acc.length > 0) {
+        [cues addObject:@{@"start": windows[accWindow][@"start"], @"end": windows[accWindow][@"end"], @"text": [acc copy]}];
+    }
+    if (cues.count >= sorted.count) return nil;
+    return cues;
+}
+
 static void PiPSub_RefreshSnapshot(void) {
     if (![NSThread isMainThread]) return;
     id vc = PiPSub_CaptionVC;
@@ -221,6 +289,9 @@ static void PiPSub_RefreshSnapshot(void) {
     [snapshot sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"start"] compare:b[@"start"]];
     }];
+    NSUInteger rawCaptionCount = snapshot.count;
+    NSArray<NSDictionary *> *grouped = PiPSub_GroupCaptionsIntoCues(snapshot, captions);
+    if (grouped) snapshot = [grouped mutableCopy];
     NSString *labelText = nil;
     @try { labelText = PiPSub_ScanLabelText([vc view], 0); } @catch (id ex) { labelText = nil; }
     // _visibleCaptions is the set YouTube itself computed as visible at the
@@ -230,8 +301,19 @@ static void PiPSub_RefreshSnapshot(void) {
     @try {
         NSSet *visible = [vc valueForKey:@"_visibleCaptions"];
         if ([visible isKindOfClass:[NSSet class]] && visible.count > 0) {
+            // _visibleCaptions is an NSSet: enumeration order is arbitrary,
+            // so joining it unsorted scrambles the words. Sort by startTime
+            // first so the fallback reads exactly as YouTube displays it.
+            NSArray *visibleArray = [[visible allObjects] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+                CGFloat sa = 0, sb = 0;
+                @try { sa = [(MLCaption *)a startTime]; } @catch (id ex) {}
+                @try { sb = [(MLCaption *)b startTime]; } @catch (id ex) {}
+                if (sa < sb) return NSOrderedAscending;
+                if (sa > sb) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
             NSMutableString *joined = [NSMutableString string];
-            for (id item in visible) {
+            for (id item in visibleArray) {
                 NSString *piece = nil;
                 @try { piece = PiPSub_JoinSegments([(MLCaption *)item segments]); } @catch (id ex) { piece = nil; }
                 if (piece.length > 0) {
@@ -257,7 +339,7 @@ static void PiPSub_RefreshSnapshot(void) {
     if ((NSInteger)snapshot.count != PiPSub_LastLoggedCount || ![fallback isEqualToString:PiPSub_LastLoggedFallback]) {
         PiPSub_LastLoggedCount = (NSInteger)snapshot.count;
         PiPSub_LastLoggedFallback = [fallback copy];
-        PiPSub_Log(@"snapshot: %lu captions, fallback: %@", (unsigned long)snapshot.count, fallback.length > 0 ? fallback : @"(none)");
+        PiPSub_Log(@"snapshot: %lu captions, %lu cues, fallback: %@", (unsigned long)rawCaptionCount, (unsigned long)snapshot.count, fallback.length > 0 ? fallback : @"(none)");
     }
 }
 
@@ -314,11 +396,25 @@ static NSString *PiPSub_CaptionTextForTime(CFTimeInterval t) {
         fallback = PiPSub_FallbackText;
         fallbackAt = PiPSub_FallbackAt;
     }
-    for (NSDictionary *entry in snapshot) {
-        CFTimeInterval start = [entry[@"start"] doubleValue];
-        CFTimeInterval end = [entry[@"end"] doubleValue];
-        // Small tolerance for PTS / caption-boundary rounding.
-        if (t + 0.05 >= start && t < end + 0.05) return entry[@"text"];
+    // Snapshot is sorted by start. Binary-search the last entry starting at
+    // or before t, then scan back over overlapping entries only — a linear
+    // scan over all 35k word-level entries per frame would drop frames.
+    NSUInteger count = snapshot.count;
+    if (count > 0) {
+        NSUInteger lo = 0, hi = count;
+        while (lo < hi) {
+            NSUInteger mid = lo + (hi - lo) / 2;
+            if ([snapshot[mid][@"start"] doubleValue] <= t + 0.05) lo = mid + 1;
+            else hi = mid;
+        }
+        NSUInteger checked = 0;
+        for (NSInteger i = (NSInteger)lo - 1; i >= 0 && checked < 64; i--, checked++) {
+            NSDictionary *entry = snapshot[i];
+            CFTimeInterval start = [entry[@"start"] doubleValue];
+            CFTimeInterval end = [entry[@"end"] doubleValue];
+            // Small tolerance for PTS / caption-boundary rounding.
+            if (t + 0.05 >= start && t < end + 0.05) return entry[@"text"];
+        }
     }
     // Fallback: whatever YouTube is currently displaying inline. Only fresh
     // label reads count, so a stale caption cannot linger in PiP.
