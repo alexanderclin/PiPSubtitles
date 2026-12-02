@@ -51,6 +51,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import <YouTubeHeader/HAMSBDLSampleBufferRenderingView.h>
 #import <YouTubeHeader/MLCaption.h>
 #import <YouTubeHeader/MLCaptionSegment.h>
@@ -681,6 +682,47 @@ static CMSampleBufferRef PiPSub_BurnCaption(CMSampleBufferRef sampleBuffer) {
 
 // ----------------------------------------------------------------- hooks ---
 
+static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer);
+
+// AVSampleBufferVideoRenderer is iOS 17+ and the build targets iOS 15, so
+// a %hook on it is rejected under -Werror (unguarded availability). Hook
+// it at runtime instead: no compile-time class reference, and the hook
+// installs only when the class exists. The install is also attempted
+// lazily on the first layer enqueue, in case the class is not registered
+// yet at load time.
+static IMP PiPSub_OrigRendererEnqueue = NULL;
+static void PiPSub_RendererEnqueue(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
+    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES);
+    typedef void (*PiPSub_OrigEnqueueFn)(id, SEL, CMSampleBufferRef);
+    PiPSub_OrigEnqueueFn orig = (PiPSub_OrigEnqueueFn)PiPSub_OrigRendererEnqueue;
+    if (!orig) {
+        if (burned) CFRelease(burned);
+        return;
+    }
+    if (burned) {
+        orig(self, _cmd, burned);
+        CFRelease(burned);
+    } else {
+        orig(self, _cmd, sampleBuffer);
+    }
+}
+static void PiPSub_InstallRendererHook(void) {
+    Class cls = NSClassFromString(@"AVSampleBufferVideoRenderer");
+    if (!cls) {
+        PiPSub_Log(@"renderer hook: class not found");
+        return;
+    }
+    Method method = class_getInstanceMethod(cls, @selector(enqueueSampleBuffer:));
+    if (!method) {
+        PiPSub_Log(@"renderer hook: enqueueSampleBuffer: not found");
+        return;
+    }
+    if (PiPSub_OrigRendererEnqueue) return;
+    PiPSub_OrigRendererEnqueue = method_getImplementation(method);
+    method_setImplementation(method, (IMP)PiPSub_RendererEnqueue);
+    PiPSub_Log(@"renderer hook installed");
+}
+
 // Diagnostic probe (0.1.4): the 0.1.3 on-device log showed PiP starting
 // via the MLPIP delegate but no "caption:" line, which means either the
 // layer enqueue hook never fires (YouTube 21.x may enqueue via the
@@ -693,6 +735,8 @@ static NSUInteger PiPSub_ProbeLayerCount;
 static NSUInteger PiPSub_ProbeRendererCount;
 static NSTimeInterval PiPSub_ProbeLastLog;
 static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBuffer, BOOL isRenderer) {
+    static dispatch_once_t PiPSub_RendererHookOnce;
+    dispatch_once(&PiPSub_RendererHookOnce, ^{ PiPSub_InstallRendererHook(); });
     if (!PiPSubtitlesEnabled() || !PiPSub_PiPActive || LegacyPiP()) return NULL;
     if (sampleBuffer) {
         NSUInteger *countPtr = isRenderer ? &PiPSub_ProbeRendererCount : &PiPSub_ProbeLayerCount;
@@ -729,20 +773,6 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
 
 - (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
     CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, NO);
-    if (burned) {
-        %orig(burned);
-        CFRelease(burned);
-    } else {
-        %orig;
-    }
-}
-
-%end
-
-%hook AVSampleBufferVideoRenderer
-
-- (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    CMSampleBufferRef burned = PiPSub_MaybeBurnSampleBuffer(sampleBuffer, YES);
     if (burned) {
         %orig(burned);
         CFRelease(burned);
@@ -890,4 +920,5 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
     } @catch (id ex) {}
     PiPSub_Log(@"=== launch === loaded (standalone), log: %@", PiPSub_LogPath());
     %init(PiPSubtitles);
+    PiPSub_InstallRendererHook();
 }
