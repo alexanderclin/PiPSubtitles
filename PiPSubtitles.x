@@ -724,7 +724,6 @@ static void PiPSub_DumpHAMInfo(void) {
             for (unsigned int i = 0; ivars && i < ivarCount && i < 40; i++) {
                 PiPSub_Log(@"dump: %@ ivar %s %s", name, ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i]) ?: "");
             }
-            }
             if (ivars) free(ivars);
         }
     });
