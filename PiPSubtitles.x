@@ -1119,6 +1119,22 @@ static void PiPSub_ProbePixelBufferRenderingView(void) {
         PiPSub_Log(@"pixel probe: exception: %@", ex);
     }
 }
+// 0.1.19: encode-only probe callback. VTCompressionSession is an
+// iOS 8 API, so no availability guard is needed. The session does
+// not retain the output sample buffer for us; log only, never release.
+static int PiPSub_EncodeCallbackCount = 0;
+static void PiPSub_EncodeCallback(void *outputCallbackRefCon, void *sourceFrameRefCon, OSStatus status, VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer) {
+    PiPSub_EncodeCallbackCount++;
+    if (PiPSub_EncodeCallbackCount > 10) return; // log cap for the probe
+    size_t totalSize = sampleBuffer ? CMSampleBufferGetTotalSampleSize(sampleBuffer) : 0;
+    CMTime pts = sampleBuffer ? CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer) : kCMTimeInvalid;
+    PiPSub_Log(@"pixel probe: encode callback #%d status=%d flags=%u size=%lu pts=%.2f",
+               PiPSub_EncodeCallbackCount, (int)status, (unsigned)infoFlags, (unsigned long)totalSize,
+               CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : -1.0);
+}
+static VTCompressionSessionRef PiPSub_EncodeSession = NULL;
+static BOOL PiPSub_EncodeSessionFailed = NO;
+static int PiPSub_EncodeAttempts = 0;
 static void PiPSub_ProbeDisplayedPixelBuffer(void) {
     static NSTimeInterval lastProbe = 0;
     static BOOL loggedNoView = NO;
@@ -1329,6 +1345,40 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
                             }
                             PiPSub_Log(@"pixel probe: transfer draw #%d fmt=%08x burned=%@ textLen=%lu fdStatus=%d sbStatus=%d",
                                        transferAttempts, (unsigned)dstFmt, burned2 ? @"yes" : @"no", (unsigned long)text.length, (int)fdStatus2, (int)sbStatus2);
+                            // 0.1.19: encode-only probe — encode the burned
+                            // 420v frame with VTCompressionSession and log
+                            // the async callback. Nothing is enqueued and
+                            // no content source is touched.
+                            if (burned2 && dstFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && PiPSub_EncodeAttempts < 3) {
+                                PiPSub_EncodeAttempts++;
+                                if (!PiPSub_EncodeSession && !PiPSub_EncodeSessionFailed) {
+                                    OSStatus cs = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)w, (int32_t)h, kCMVideoCodecType_H264,
+                                                                             NULL, NULL, NULL, PiPSub_EncodeCallback, NULL, &PiPSub_EncodeSession);
+                                    if (cs == noErr && PiPSub_EncodeSession) {
+                                        VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+                                        VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+                                        SInt32 br = 4000000;
+                                        CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
+                                        if (brNum) { VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_AverageBitRate, brNum); CFRelease(brNum); }
+                                        SInt32 kf = 60;
+                                        CFNumberRef kfNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &kf);
+                                        if (kfNum) { VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, kfNum); CFRelease(kfNum); }
+                                        VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+                                        OSStatus prep = VTCompressionSessionPrepareToEncodeFrames(PiPSub_EncodeSession);
+                                        PiPSub_Log(@"pixel probe: encode session created status=%d prepare=%d", (int)cs, (int)prep);
+                                    } else {
+                                        PiPSub_EncodeSessionFailed = YES;
+                                        PiPSub_Log(@"pixel probe: encode session create failed status=%d", (int)cs);
+                                    }
+                                }
+                                if (PiPSub_EncodeSession) {
+                                    CVImageBufferRef bib2 = CMSampleBufferGetImageBuffer(burned2);
+                                    VTEncodeInfoFlags encFlags = 0;
+                                    CMTime epts = CMTimeMakeWithSeconds(t, 600);
+                                    OSStatus enc = VTCompressionSessionEncodeFrame(PiPSub_EncodeSession, bib2, epts, CMTimeMake(1, 30), NULL, NULL, &encFlags);
+                                    PiPSub_Log(@"pixel probe: encode #%d status=%d flags=%u pts=%.2f", PiPSub_EncodeAttempts, (int)enc, (unsigned)encFlags, t);
+                                }
+                            }
                             if (burned2) CFRelease(burned2);
                             if (sb2) CFRelease(sb2);
                             if (fd2) CFRelease(fd2);
