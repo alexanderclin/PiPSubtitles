@@ -9,6 +9,7 @@ on:
       - 'Header.h'
       - 'PiPCaptionTimeline.*'
       - 'PiPCaptionPainter.*'
+      - 'PiPVideoFeed.*'
       - 'tests/**'
       - 'Makefile'
       - 'control'
@@ -30,6 +31,13 @@ jobs:
           clang -fobjc-arc -Wall -Wextra -Werror -I. -framework Foundation \
             PiPCaptionTimeline.m tests/CaptionTimelineTests.m -o "$RUNNER_TEMP/caption-tests"
           "$RUNNER_TEMP/caption-tests"
+
+      - name: Test independent video decoding
+        run: |
+          clang -fobjc-arc -Wall -Wextra -Werror -I. -framework Foundation -framework CoreMedia \
+            -framework CoreVideo -framework VideoToolbox PiPVideoFeed.m tests/VideoFeedTests.m \
+            -o "$RUNNER_TEMP/video-feed-tests"
+          "$RUNNER_TEMP/video-feed-tests"
 
       - name: Install dependencies
         run: brew install ldid dpkg

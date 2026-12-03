@@ -2,6 +2,7 @@
 #import <AVKit/AVKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import <YouTubeHeader/HAMSBDLSampleBufferRenderingView.h>
 #import <YouTubeHeader/MLCaption.h>
 #import <YouTubeHeader/MLFormat3Captions.h>
@@ -14,6 +15,7 @@
 #import "Header.h"
 #import "PiPCaptionPainter.h"
 #import "PiPCaptionTimeline.h"
+#import "PiPVideoFeed.h"
 #include <math.h>
 
 @interface HAMSBDLSampleBufferRenderingView (PiPSubtitles)
@@ -83,6 +85,49 @@ static __weak AVPictureInPictureController *PiPSubLastStockStart;
 static __weak AVPictureInPictureController *PiPSubLatestStockController;
 static __weak AVPictureInPictureController *PiPSubReportedAutoFailure;
 static NSTimeInterval PiPSubRetryAutomaticAfter;
+static char PiPVideoFeedKey;
+static char PiPForwardedActiveKey;
+
+static void (*PiPOriginalRendererEnqueue)(id, SEL, CMSampleBufferRef);
+static void (*PiPOriginalRendererFlush)(id, SEL);
+static void (*PiPOriginalRendererFlushWithCompletion)(id, SEL, BOOL, void (^)(void));
+
+static void PiPReceiveRendererSample(id renderer, SEL command, CMSampleBufferRef sample) {
+    PiPVideoFeed *feed = objc_getAssociatedObject(renderer, &PiPVideoFeedKey);
+    [feed receiveSampleBuffer:sample];
+    PiPOriginalRendererEnqueue(renderer, command, sample);
+}
+
+static void PiPResetRendererFeed(id renderer, SEL command) {
+    PiPVideoFeed *feed = objc_getAssociatedObject(renderer, &PiPVideoFeedKey);
+    [feed reset];
+    PiPOriginalRendererFlush(renderer, command);
+}
+
+static void PiPResetRendererFeedWithCompletion(id renderer, SEL command, BOOL remove, void (^completion)(void)) {
+    PiPVideoFeed *feed = objc_getAssociatedObject(renderer, &PiPVideoFeedKey);
+    [feed reset];
+    PiPOriginalRendererFlushWithCompletion(renderer, command, remove, completion);
+}
+
+static void PiPInstallRendererFeed(void) {
+    Class rendererClass = NSClassFromString(@"AVSampleBufferVideoRenderer");
+    Method enqueue = class_getInstanceMethod(rendererClass, @selector(enqueueSampleBuffer:));
+    if (enqueue) {
+        PiPOriginalRendererEnqueue = (void (*)(id, SEL, CMSampleBufferRef))method_setImplementation(
+            enqueue, (IMP)PiPReceiveRendererSample);
+    }
+    Method flush = class_getInstanceMethod(rendererClass, @selector(flush));
+    if (flush) {
+        PiPOriginalRendererFlush = (void (*)(id, SEL))method_setImplementation(flush, (IMP)PiPResetRendererFeed);
+    }
+    Method flushWithCompletion = class_getInstanceMethod(rendererClass,
+        @selector(flushWithRemovalOfDisplayedImage:completionHandler:));
+    if (flushWithCompletion) {
+        PiPOriginalRendererFlushWithCompletion = (void (*)(id, SEL, BOOL, void (^)(void)))method_setImplementation(
+            flushWithCompletion, (IMP)PiPResetRendererFeedWithCompletion);
+    }
+}
 
 static UIWindow *PiPSubVisibleWindow(UIView *view) {
     UIWindow *window = view.window;
@@ -196,9 +241,13 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     CFTimeInterval _lastFrameAt;
     double _lastFrameMediaTime;
     CVPixelBufferRef _lastFrame;
+    CVPixelBufferRef _lastReadbackFrame;
+    PiPVideoFeed *_feed;
+    __weak id _tappedRenderer;
+    BOOL _loggedIndependentFrame;
+    BOOL _loggedVideoStall;
     CGSize _presentationSize;
     PiPCaptionPainter *_painter;
-    NSString *_lastCaption;
     CMTimebaseRef _clock;
     BOOL _paused;
     BOOL _hasPlaybackState;
@@ -211,6 +260,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 
 - (void)dealloc {
     if (_lastFrame) CVPixelBufferRelease(_lastFrame);
+    if (_lastReadbackFrame) CVPixelBufferRelease(_lastReadbackFrame);
     if (_clock) CFRelease(_clock);
 }
 
@@ -267,12 +317,23 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (BOOL)renderFrameAtTime:(double)mediaTime caption:(NSString *)caption {
-    CVPixelBufferRef frame = [self copyVideoFrame];
-    if (!frame) return NO;
-    if (frame == _lastFrame && (caption == _lastCaption || [caption isEqualToString:_lastCaption])) {
+    double frameTime = NAN;
+    CVPixelBufferRef frame = [_feed copyFrameAtTime:mediaTime presentationTime:&frameTime];
+    BOOL independent = frame != NULL;
+    if (!frame) {
+        if (_loggedIndependentFrame && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return NO;
+        frame = [self copyVideoFrame];
+        if (!frame) return NO;
+        if (frame == _lastReadbackFrame) {
+            CVPixelBufferRelease(frame);
+            return NO;
+        }
+    }
+    if (frame == _lastFrame) {
         CVPixelBufferRelease(frame);
         return NO;
     }
+    if (independent) caption = self.player.isPlayingAd ? nil : [_timeline textAtTime:frameTime];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     id<AVQueuedSampleBufferRendering> renderer = self.videoView.displayLayer;
@@ -304,7 +365,17 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         if (_lastFrame) CVPixelBufferRelease(_lastFrame);
         else PiPSubLog(@"First VIDEO frame enqueued");
         _lastFrame = frame;
-        _lastCaption = [caption copy];
+        if (!independent) {
+            if (_lastReadbackFrame) CVPixelBufferRelease(_lastReadbackFrame);
+            _lastReadbackFrame = CVPixelBufferRetain(frame);
+        } else if (!_loggedIndependentFrame) {
+            _loggedIndependentFrame = YES;
+            PiPSubLog(@"First frame from independent video decoder");
+        }
+        if (_loggedVideoStall) {
+            _loggedVideoStall = NO;
+            PiPSubLog(@"Fresh video frames resumed");
+        }
         if (!CGSizeEqualToSize(size, _presentationSize)) {
             _presentationSize = size;
             if ([self.controller respondsToSelector:@selector(sampleBufferDisplayLayerRenderSizeDidChangeToSize:)]) {
@@ -361,6 +432,17 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         [self.videoView.topAnchor constraintEqualToAnchor:anchor.topAnchor],
         [self.videoView.bottomAnchor constraintEqualToAnchor:anchor.bottomAnchor],
     ]];
+    _feed = [PiPVideoFeed new];
+    AVSampleBufferDisplayLayer *sourceLayer = self.sourceLayer;
+    if (sourceLayer) {
+        objc_setAssociatedObject(sourceLayer, &PiPVideoFeedKey, _feed, OBJC_ASSOCIATION_RETAIN);
+        if (@available(iOS 17.0, *)) {
+            _tappedRenderer = sourceLayer.sampleBufferRenderer;
+            if (_tappedRenderer) {
+                objc_setAssociatedObject(_tappedRenderer, &PiPVideoFeedKey, _feed, OBJC_ASSOCIATION_RETAIN);
+            }
+        }
+    }
     self.stopCompletions = [NSMutableArray array];
     _deadline = CACurrentMediaTime() + (self.automatic ? 3 : 2);
     __weak PiPSubSession *weakSelf = self;
@@ -586,10 +668,13 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         NSString *reason = self.requestedStart ? @"AVKit gave no media PiP start callback" :
             (_lastFrame ? @"Captioned layer did not become ready for media PiP" : @"No usable video frame");
         [self beginFallback:reason];
-    } else if (self.active && ((!self.sourceView && !self.sourceLayer) ||
-               (now - _lastFrameAt > 3 && fabs(mediaTime - _lastFrameMediaTime) > 2))) {
-        PiPSubLog(@"Video frame capture stalled during playback");
+    } else if (self.active && !self.sourceView && !self.sourceLayer) {
         [self stop];
+    } else if (self.active && !_paused && !_loggedVideoStall &&
+               now - _lastFrameAt > 2 && fabs(mediaTime - _lastFrameMediaTime) > 1) {
+        _loggedVideoStall = YES;
+        PiPSubLog([NSString stringWithFormat:@"Video frames stalled (packets %lu, decoded %lu, decode status %d)",
+            (unsigned long)_feed.packetCount, (unsigned long)_feed.decodedFrameCount, (int)_feed.lastDecodeError]);
     }
 }
 
@@ -600,6 +685,13 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     [self.timer invalidate];
     self.timer = nil;
     self.controller.delegate = nil;
+    if (self.stockController) objc_setAssociatedObject(self.stockController, &PiPForwardedActiveKey, nil, OBJC_ASSOCIATION_RETAIN);
+    for (id owner in @[self.sourceLayer ?: NSNull.null, _tappedRenderer ?: NSNull.null]) {
+        if (objc_getAssociatedObject(owner, &PiPVideoFeedKey) == _feed) {
+            objc_setAssociatedObject(owner, &PiPVideoFeedKey, nil, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    [_feed reset];
     [self.videoView removeFromSuperview];
     if (PiPSubCurrentSession == self) PiPSubCurrentSession = nil;
     for (PiPSubStopCompletion completion in completions) completion();
@@ -646,6 +738,9 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)controller {
     self.requestedStart = YES;
     self.active = YES;
+    if (self.stockController) {
+        objc_setAssociatedObject(self.stockController, &PiPForwardedActiveKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
     NSArray<PiPSubStartCompletion> *completions = [self.startCompletions copy];
     [self.startCompletions removeAllObjects];
     self.fallback = nil;
@@ -677,6 +772,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)controller {
     BOOL wasActive = self.active;
     self.active = NO;
+    if (self.stockController) objc_setAssociatedObject(self.stockController, &PiPForwardedActiveKey, nil, OBJC_ASSOCIATION_RETAIN);
     if (wasActive && [self.stockDelegate respondsToSelector:_cmd]) {
         [self.stockDelegate pictureInPictureControllerDidStopPictureInPicture:self.stockController];
     }
@@ -923,6 +1019,24 @@ static BOOL PiPSubStart(AVPictureInPictureController *stock, PiPSubStartCompleti
 }
 %end
 
+%hook AVSampleBufferDisplayLayer
+- (void)enqueueSampleBuffer:(CMSampleBufferRef)sample {
+    PiPVideoFeed *feed = objc_getAssociatedObject(self, &PiPVideoFeedKey);
+    [feed receiveSampleBuffer:sample];
+    %orig;
+}
+- (void)flush {
+    PiPVideoFeed *feed = objc_getAssociatedObject(self, &PiPVideoFeedKey);
+    [feed reset];
+    %orig;
+}
+- (void)flushAndRemoveImage {
+    PiPVideoFeed *feed = objc_getAssociatedObject(self, &PiPVideoFeedKey);
+    [feed reset];
+    %orig;
+}
+%end
+
 static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ PiPSubStockStarted(stock); });
@@ -1000,8 +1114,7 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
 }
 
 - (BOOL)isPictureInPictureActive {
-    if ([NSThread isMainThread] && PiPSubCurrentSession.stockController == self &&
-        PiPSubCurrentSession.active) return YES;
+    if (objc_getAssociatedObject(self, &PiPForwardedActiveKey)) return YES;
     return %orig;
 }
 
@@ -1026,8 +1139,9 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.3, native media PiP handoff)");
+    PiPSubLog(@"=== launch === loaded (0.2.4, independent PiP video feed)");
     %init;
+    PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
             PiPSubPrepareAutomaticSession();

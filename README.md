@@ -16,6 +16,8 @@ While YouTube is playing with CC enabled, the tweak prepares the media PiP layer
 
 Version 0.2.3 waits for the first captioned video surface to display, gives AVKit the frame's presentation size, and makes the surface visible for the transition into the floating window. The startup log records the request state and AVKit's result when available.
 
+Version 0.2.4 mirrors YouTube's incoming video packets into an independent decoder while PiP is running. This lets new frames reach PiP when YouTube's inline surface is hidden. Captions advance with the video frames sent to PiP. The log records the first independently decoded frame and reports packet and decoder counts if the picture stalls.
+
 ## What changed in 0.2.0
 
 The 0.1.x releases established that YouTube's Format3 caption track was readable on device. The active video enqueue path carried compressed samples, so the original image-buffer hook had no pixels to draw into. The 0.1.19–0.1.20 encoder probe crashed in LiveContainer. The 0.1.14–0.1.15 and 0.1.21 content-source replacements crashed at PiP start. The 0.1.23 release drew a diagnostic overlay on YouTube's layer to test visibility.
