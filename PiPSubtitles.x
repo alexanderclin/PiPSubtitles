@@ -348,6 +348,7 @@ static void PiPSub_NoteCaptionController(id vc) {
 
 static void PiPSub_OverlaySetText(NSString *text);
 static BOOL PiPSub_TriedSwap;
+static void PiPSub_ProbeDisplayedPixelBuffer(void);
 static void PiPSub_StartRefreshTimer(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_StartRefreshTimer(); });
@@ -357,6 +358,7 @@ static void PiPSub_StartRefreshTimer(void) {
     PiPSub_RefreshTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
         if (!PiPSub_PiPActive) { [timer invalidate]; PiPSub_RefreshTimer = nil; return; }
         PiPSub_RefreshSnapshot();
+        PiPSub_ProbeDisplayedPixelBuffer();
     }];
 }
 
@@ -924,6 +926,76 @@ static CALayer *PiPSub_OverlayHostLayer;
 static CATextLayer *PiPSub_OverlayTextLayer;
 static NSString *PiPSub_OverlayLastText;
 static __weak AVPictureInPictureController *PiPSub_PiPController;
+// 0.1.15: the 0.1.14 on-device log proved the display-layer constructors
+// build a source and setContentSource: returns, but YouTube crashed
+// right after PiP started. The swapped source was only a local in
+// TrySwap, so hold it in a static for the life of the session: if the
+// PiP controller's setter does not retain it, the post-swap crash is a
+// dangling source. The helper is shared by the post-start swap
+// (TrySwap) and the pre-start swap (newContentSource hook), and logs
+// whether the host layer is the same layer the current source wraps.
+static id PiPSub_SwappedSource;
+static id PiPSub_MakeDisplayLayerContentSource(id curSource) {
+    CALayer *hostLayer = PiPSub_OverlayHostLayer;
+    if (!hostLayer) return nil;
+    @try {
+        // The display-layer constructors need the sample-buffer playback
+        // delegate (PiP controls) from the current content source: reuse
+        // it so the swapped source behaves like the original one.
+        id playbackDelegate = nil;
+        if (curSource && [curSource respondsToSelector:@selector(sampleBufferPlaybackDelegate)]) {
+            playbackDelegate = ((id (*)(id, SEL))objc_msgSend)(curSource, @selector(sampleBufferPlaybackDelegate));
+        }
+        id sourceLayer = nil;
+        if (curSource && [curSource respondsToSelector:@selector(sampleBufferDisplayLayer)]) {
+            sourceLayer = ((id (*)(id, SEL))objc_msgSend)(curSource, @selector(sampleBufferDisplayLayer));
+        }
+        CGSize renderSize = CGSizeZero;
+        if (curSource && [curSource respondsToSelector:@selector(initialRenderSize)]) {
+            renderSize = ((CGSize (*)(id, SEL))objc_msgSend)(curSource, @selector(initialRenderSize));
+        }
+        PiPSub_Log(@"overlay: make source: cur=%p %@ delegate=%p %@ host=%p %@ sourceLayer=%p %@ same=%d renderSize=%@",
+                    curSource, curSource ? NSStringFromClass([curSource class]) : @"(nil)",
+                    playbackDelegate, playbackDelegate ? NSStringFromClass([playbackDelegate class]) : @"(nil)",
+                    hostLayer, NSStringFromClass([hostLayer class]),
+                    sourceLayer, sourceLayer ? NSStringFromClass([sourceLayer class]) : @"(nil)",
+                    sourceLayer == (id)hostLayer ? 1 : 0, NSStringFromCGSize(renderSize));
+        // Try the plausible constructors in order; the class has no
+        // factory methods, so one of the inits must be how
+        // MLPIPController builds it.
+        static SEL initSels[3];
+        static dispatch_once_t initSelsOnce;
+        dispatch_once(&initSelsOnce, ^{
+            initSels[0] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:playbackDelegate:");
+            initSels[1] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:initialRenderSize:playbackDelegate:");
+            initSels[2] = NSSelectorFromString(@"initWithPlayerLayer:");
+        });
+        id src = nil;
+        for (int i = 0; i < 3 && !src; i++) {
+            id candidate = [AVPictureInPictureControllerContentSource alloc];
+            if (![candidate respondsToSelector:initSels[i]]) continue;
+            PiPSub_Log(@"overlay: constructor %s exists", sel_getName(initSels[i]));
+            // Only call the display-layer constructors: passing the
+            // layer to a player-layer constructor would build a broken
+            // source.
+            if (i > 1) continue;
+            PiPSub_Log(@"overlay: trying constructor %s", sel_getName(initSels[i]));
+            if (i == 0) {
+                src = ((id (*)(id, SEL, id, id))objc_msgSend)(candidate, initSels[i], (id)hostLayer, playbackDelegate);
+            } else {
+                src = ((id (*)(id, SEL, id, CGSize, id))objc_msgSend)(candidate, initSels[i], (id)hostLayer, renderSize, playbackDelegate);
+            }
+        }
+        if (src) {
+            PiPSub_SwappedSource = src;
+            PiPSub_Log(@"overlay: display-layer source built %p (retained)", src);
+        }
+        return src;
+    } @catch (id ex) {
+        PiPSub_Log(@"overlay: make source exception: %@", ex);
+        return nil;
+    }
+}
 static void PiPSub_TrySwapContentSource(void) {
     if (PiPSub_TriedSwap) return;
     AVPictureInPictureController *pip = PiPSub_PiPController;
@@ -945,50 +1017,18 @@ static void PiPSub_TrySwapContentSource(void) {
         PiPSub_Log(@"overlay: source instance method: %s", sel_getName(method_getName(instanceMethods[i])));
     }
     if (instanceMethods) free(instanceMethods);
-    id src = nil;
-    // The display-layer constructors need the sample-buffer playback
-    // delegate (PiP controls) from the current content source: reuse it
-    // so the swapped source behaves like the original one.
     id curSource = nil;
     if ([pip respondsToSelector:@selector(contentSource)]) {
         curSource = ((id (*)(id, SEL))objc_msgSend)(pip, @selector(contentSource));
     }
-    id playbackDelegate = nil;
-    if (curSource && [curSource respondsToSelector:@selector(sampleBufferPlaybackDelegate)]) {
-        playbackDelegate = ((id (*)(id, SEL))objc_msgSend)(curSource, @selector(sampleBufferPlaybackDelegate));
+    if (curSource && curSource == PiPSub_SwappedSource) {
+        PiPSub_Log(@"overlay: TrySwap: already using swapped source %p, skipping", curSource);
+        return;
     }
-    PiPSub_Log(@"overlay: current source=%@ delegate=%@", curSource ? NSStringFromClass([curSource class]) : @"(nil)", playbackDelegate ? NSStringFromClass([playbackDelegate class]) : @"(nil)");
-    // Try the plausible constructors in order; the class has no factory
-    // methods, so one of the inits must be how MLPIPController builds it.
-    static SEL initSels[3];
-    static dispatch_once_t initSelsOnce;
-    dispatch_once(&initSelsOnce, ^{
-        initSels[0] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:playbackDelegate:");
-        initSels[1] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:initialRenderSize:playbackDelegate:");
-        initSels[2] = NSSelectorFromString(@"initWithPlayerLayer:");
-    });
-    for (int i = 0; i < 3 && !src; i++) {
-        id candidate = [AVPictureInPictureControllerContentSource alloc];
-        if (![candidate respondsToSelector:initSels[i]]) continue;
-        PiPSub_Log(@"overlay: constructor %s exists", sel_getName(initSels[i]));
-        // Only call the display-layer constructors: passing the layer to
-        // a player-layer constructor would build a broken source.
-        if (i > 1) continue;
-        PiPSub_Log(@"overlay: trying constructor %s", sel_getName(initSels[i]));
-        if (i == 0) {
-            src = ((id (*)(id, SEL, id, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer, playbackDelegate);
-        } else {
-            CGSize renderSize = CGSizeZero;
-            if (curSource && [curSource respondsToSelector:@selector(initialRenderSize)]) {
-                renderSize = ((CGSize (*)(id, SEL))objc_msgSend)(curSource, @selector(initialRenderSize));
-            }
-            src = ((id (*)(id, SEL, id, CGSize, id))objc_msgSend)(candidate, initSels[i], (id)PiPSub_OverlayHostLayer, renderSize, playbackDelegate);
-        }
-    }
+    PiPSub_Log(@"overlay: TrySwap: current source=%@ delegate check via make source", curSource ? NSStringFromClass([curSource class]) : @"(nil)");
+    id src = PiPSub_MakeDisplayLayerContentSource(curSource);
     if (!src) {
         PiPSub_Log(@"overlay: no usable content-source constructor at runtime");
-    }
-    if (!src) {
         PiPSub_Log(@"overlay: display-layer source creation failed on swap");
         return;
     }
@@ -1042,13 +1082,113 @@ static void PiPSub_OverlayAttachOnMain(CALayer *host) {
     PiPSub_TrySwapContentSource();
 }
 static IMP PiPSub_OrigDisplayLayer = NULL;
+// Decoded-frame probe (0.1.15): no ObjC enqueue point ever sees a
+// decoded frame (all compressed AV1), and the VT hook fails under
+// LiveContainer, but the rendering view exposes
+// -copyDisplayedPixelBuffer and the ML subclass exposes a
+// pixel-buffer rendering view plus supported codecs/formats. Log-only:
+// call copyDisplayedPixelBuffer once a second from the PiP refresh
+// timer (main queue, PiP active) and report whether it returns a real,
+// changing pixel buffer, and dump the ML pixel-buffer accessors once.
+// If it returns decoded frames, the burn-in path becomes copy ->
+// draw caption -> re-encode -> our own display layer, with no
+// VTDecompressionSession hook needed.
+static __weak id PiPSub_RenderingView;
+static void *PiPSub_LastDisplayedPixelBuffer;
+static void PiPSub_ProbePixelBufferRenderingView(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    id view = PiPSub_RenderingView;
+    if (!view) {
+        PiPSub_Log(@"pixel probe: no rendering view");
+        return;
+    }
+    @try {
+        PiPSub_Log(@"pixel probe: rendering view=%p %@", view, NSStringFromClass([view class]));
+        if ([view respondsToSelector:@selector(pixelBufferRenderingView)]) {
+            id pbv = ((id (*)(id, SEL))objc_msgSend)(view, @selector(pixelBufferRenderingView));
+            PiPSub_Log(@"pixel probe: pixelBufferRenderingView=%p %@", pbv, pbv ? NSStringFromClass([pbv class]) : @"(nil)");
+        }
+        if ([view respondsToSelector:@selector(supportedCodecs)]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(view, @selector(supportedCodecs));
+            NSString *d = [NSString stringWithFormat:@"%@", v];
+            if (d.length > 200) d = [d substringToIndex:200];
+            PiPSub_Log(@"pixel probe: supportedCodecs=%@", d);
+        }
+        if ([view respondsToSelector:@selector(supportedPixelFormats)]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(view, @selector(supportedPixelFormats));
+            NSString *d = [NSString stringWithFormat:@"%@", v];
+            if (d.length > 200) d = [d substringToIndex:200];
+            PiPSub_Log(@"pixel probe: supportedPixelFormats=%@", d);
+        }
+        if ([view respondsToSelector:@selector(requiredPixelBufferAttributes)]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(view, @selector(requiredPixelBufferAttributes));
+            NSString *d = [NSString stringWithFormat:@"%@", v];
+            if (d.length > 200) d = [d substringToIndex:200];
+            PiPSub_Log(@"pixel probe: requiredPixelBufferAttributes=%@", d);
+        }
+    } @catch (id ex) {
+        PiPSub_Log(@"pixel probe: exception: %@", ex);
+    }
+}
+static void PiPSub_ProbeDisplayedPixelBuffer(void) {
+    static NSTimeInterval lastProbe = 0;
+    static BOOL loggedNoView = NO;
+    static BOOL loggedNoSelector = NO;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastProbe < 1.0) return;
+    lastProbe = now;
+    id view = PiPSub_RenderingView;
+    if (!view) {
+        if (!loggedNoView) {
+            loggedNoView = YES;
+            PiPSub_Log(@"pixel probe: no rendering view for copyDisplayedPixelBuffer");
+        }
+        return;
+    }
+    @try {
+        if (![view respondsToSelector:@selector(copyDisplayedPixelBuffer)]) {
+            if (!loggedNoSelector) {
+                loggedNoSelector = YES;
+                PiPSub_Log(@"pixel probe: rendering view has no copyDisplayedPixelBuffer");
+            }
+            return;
+        }
+        // "copy" in the selector means a retained (+1) CF return.
+        void *raw = ((void *(*)(id, SEL))objc_msgSend)(view, @selector(copyDisplayedPixelBuffer));
+        if (!raw) {
+            PiPSub_Log(@"pixel probe: copyDisplayedPixelBuffer=(nil)");
+            return;
+        }
+        CVPixelBufferRef pb = (CVPixelBufferRef)raw;
+        if (CFGetTypeID((CFTypeRef)raw) != CVPixelBufferGetTypeID()) {
+            PiPSub_Log(@"pixel probe: copyDisplayedPixelBuffer returned non-pixel-buffer type %lu", (unsigned long)CFGetTypeID((CFTypeRef)raw));
+            CFRelease((CFTypeRef)raw);
+            return;
+        }
+        size_t w = CVPixelBufferGetWidth(pb);
+        size_t h = CVPixelBufferGetHeight(pb);
+        OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+        BOOL changed = (raw != PiPSub_LastDisplayedPixelBuffer);
+        PiPSub_LastDisplayedPixelBuffer = raw;
+        PiPSub_Log(@"pixel probe: copyDisplayedPixelBuffer=%p %lux%lu fmt=%08x changed=%d", raw, (unsigned long)w, (unsigned long)h, (unsigned)fmt, changed ? 1 : 0);
+        CFRelease((CFTypeRef)raw);
+    } @catch (id ex) {
+        PiPSub_Log(@"pixel probe: exception: %@", ex);
+    }
+}
 static id PiPSub_DisplayLayer(id self, SEL _cmd) {
     typedef id (*PiPSub_DisplayLayerFn)(id, SEL);
     PiPSub_DisplayLayerFn orig = (PiPSub_DisplayLayerFn)PiPSub_OrigDisplayLayer;
     id layer = orig ? orig(self, _cmd) : nil;
     if (layer) {
         CALayer *host = (CALayer *)layer;
-        dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_OverlayAttachOnMain(host); });
+        PiPSub_RenderingView = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PiPSub_ProbePixelBufferRenderingView();
+            PiPSub_OverlayAttachOnMain(host);
+        });
     }
     return layer;
 }
@@ -1059,20 +1199,16 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
     PiPSub_NewContentSourceFn orig = (PiPSub_NewContentSourceFn)origImp;
     id result = orig ? orig(self, _cmd) : nil;
     PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
-    if (PiPSub_OverlayHostLayer) {
-        // The Theos SDK headers do not declare
-        // +contentSourceWithSampleBufferDisplayLayer: even though the API
-        // exists since iOS 15, so call it via objc_msgSend with a runtime
-        // availability check instead of a direct message send.
-        SEL overlaySel = NSSelectorFromString(@"contentSourceWithSampleBufferDisplayLayer:");
-        AVPictureInPictureControllerContentSource *src = nil;
-        if ([(id)[AVPictureInPictureControllerContentSource class] respondsToSelector:overlaySel]) {
-            src = ((id (*)(id, SEL, id))objc_msgSend)((id)[AVPictureInPictureControllerContentSource class], overlaySel, (id)PiPSub_OverlayHostLayer);
-        } else {
-            PiPSub_Log(@"overlay: contentSourceWithSampleBufferDisplayLayer: not available at runtime");
-        }
+    if (PiPSub_OverlayHostLayer && result) {
+        // Pre-start swap (0.1.15): build the display-layer source here,
+        // before the PiP controller is created with it, instead of only
+        // swapping after PiP started. The factory tried in 0.1.10-0.1.13
+        // does not exist at runtime; reuse the init constructors via
+        // the shared helper, with the delegate from MLPIPController's
+        // own freshly built source.
+        id src = PiPSub_MakeDisplayLayerContentSource(result);
         if (src) {
-            PiPSub_Log(@"overlay: content source replaced with display-layer source");
+            PiPSub_Log(@"overlay: newContentSource: returning display-layer source %p", src);
             return src;
         }
         PiPSub_Log(@"overlay: display-layer source creation failed, keeping original");
