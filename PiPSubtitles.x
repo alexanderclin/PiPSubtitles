@@ -53,6 +53,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <VideoToolbox/VTPixelTransferSession.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <substrate.h>
@@ -1123,6 +1124,9 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
     static BOOL loggedNoView = NO;
     static BOOL loggedNoSelector = NO;
     static int drawAttempts = 0;
+    static int transferAttempts = 0;
+    static VTPixelTransferSessionRef transferSession = NULL;
+    static BOOL transferSessionFailed = NO;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (now - lastProbe < 1.0) return;
     lastProbe = now;
@@ -1226,6 +1230,104 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
                 }
                 if (sb) CFRelease(sb);
                 if (fd) CFRelease(fd);
+            }
+        }
+        // 0.1.18: VTPixelTransferSession conversion probe — can the
+        // private "&8v0" surface be converted to a plain 420v (or BGRA)
+        // buffer the burn code accepts? In memory only, never enqueued.
+        if (transferAttempts < 3 && !transferSessionFailed) {
+            NSArray<NSDictionary *> *snap2 = nil;
+            @synchronized (PiPSub_Lock) { snap2 = PiPSub_Snapshot; }
+            if (snap2.count > 0) {
+                transferAttempts++;
+                if (!transferSession) {
+                    OSStatus createStatus = VTPixelTransferSessionCreate(kCFAllocatorDefault, &transferSession);
+                    if (createStatus != noErr || !transferSession) {
+                        transferSessionFailed = YES;
+                        PiPSub_Log(@"pixel probe: transfer session create failed status=%d", (int)createStatus);
+                    }
+                }
+                if (transferSession) {
+                    double t = [snap2[0][@"start"] doubleValue] + 0.05;
+                    NSString *text = PiPSub_CaptionTextForTime(t);
+                    static const OSType dstFormats[2] = { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_32BGRA };
+                    for (int fi = 0; fi < 2; fi++) {
+                        OSType dstFmt = dstFormats[fi];
+                        CFMutableDictionaryRef pbAttrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                        CFDictionaryRef emptyDict = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                        if (pbAttrs && emptyDict) CFDictionarySetValue(pbAttrs, kCVPixelBufferIOSurfacePropertiesKey, emptyDict);
+                        if (emptyDict) CFRelease(emptyDict);
+                        CVPixelBufferRef dst = NULL;
+                        OSStatus createDst = CVPixelBufferCreate(kCFAllocatorDefault, w, h, dstFmt, pbAttrs, &dst);
+                        if (pbAttrs) CFRelease(pbAttrs);
+                        if (createDst != kCVReturnSuccess || !dst) {
+                            PiPSub_Log(@"pixel probe: transfer #%d dst create fmt=%08x status=%d", transferAttempts, (unsigned)dstFmt, (int)createDst);
+                            continue;
+                        }
+                        OSStatus xfer = VTPixelTransferSessionTransferImage(transferSession, pb, dst);
+                        size_t dstPlanes = CVPixelBufferGetPlaneCount(dst);
+                        size_t dstStride0 = dstPlanes > 0 ? CVPixelBufferGetBytesPerRowOfPlane(dst, 0) : CVPixelBufferGetBytesPerRow(dst);
+                        NSString *samples = @"(n/a)";
+                        if (xfer == noErr) {
+                            CVReturn lk = CVPixelBufferLockBaseAddress(dst, kCVPixelBufferLock_ReadOnly);
+                            if (lk == kCVReturnSuccess) {
+                                if (dstPlanes > 0) {
+                                    const uint8_t *yBase = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+                                    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+                                    size_t yH = CVPixelBufferGetHeightOfPlane(dst, 0);
+                                    const uint8_t *uvBase = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+                                    if (yBase && uvBase && yH > 0) {
+                                        samples = [NSString stringWithFormat:@"Y(0,0)=%u Y(mid)=%u Y(end)=%u UV0=%u,%u",
+                                                   yBase[0], yBase[(h / 2) * yStride + (w / 2)], yBase[(yH - 1) * yStride + (w - 1)], uvBase[0], uvBase[1]];
+                                    } else {
+                                        samples = @"(null base)";
+                                    }
+                                } else {
+                                    const uint8_t *b = CVPixelBufferGetBaseAddress(dst);
+                                    size_t s = CVPixelBufferGetBytesPerRow(dst);
+                                    if (b) {
+                                        samples = [NSString stringWithFormat:@"BGRA(0,0)=%u,%u,%u,%u BGRA(mid)=%u,%u,%u,%u",
+                                                   b[0], b[1], b[2], b[3],
+                                                   b[(h / 2) * s + (w / 2) * 4], b[(h / 2) * s + (w / 2) * 4 + 1],
+                                                   b[(h / 2) * s + (w / 2) * 4 + 2], b[(h / 2) * s + (w / 2) * 4 + 3]];
+                                    } else {
+                                        samples = @"(null base)";
+                                    }
+                                }
+                                CVPixelBufferUnlockBaseAddress(dst, kCVPixelBufferLock_ReadOnly);
+                            } else {
+                                samples = @"(lock failed)";
+                            }
+                        }
+                        PiPSub_Log(@"pixel probe: transfer #%d fmt=%08x status=%d planes=%lu stride0=%lu samples=%@",
+                                   transferAttempts, (unsigned)dstFmt, (int)xfer, (unsigned long)dstPlanes, (unsigned long)dstStride0, samples);
+                        if (xfer == noErr) {
+                            CMVideoFormatDescriptionRef fd2 = NULL;
+                            OSStatus fdStatus2 = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, dst, &fd2);
+                            CMSampleBufferRef sb2 = NULL;
+                            OSStatus sbStatus2 = -1;
+                            if (fdStatus2 == noErr && fd2) {
+                                CMSampleTimingInfo timing2;
+                                timing2.duration = CMTimeMake(1, 30);
+                                timing2.presentationTimeStamp = CMTimeMakeWithSeconds(t, 600);
+                                timing2.decodeTimeStamp = CMTimeMakeWithSeconds(t, 600);
+                                sbStatus2 = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, dst, true, NULL, NULL, fd2, &timing2, &sb2);
+                            }
+                            CMSampleBufferRef burned2 = NULL;
+                            if (sb2) {
+                                @try { burned2 = PiPSub_BurnCaption(sb2); } @catch (id ex) {
+                                    PiPSub_Log(@"pixel probe: transfer draw exception: %@", ex);
+                                }
+                            }
+                            PiPSub_Log(@"pixel probe: transfer draw #%d fmt=%08x burned=%@ textLen=%lu fdStatus=%d sbStatus=%d",
+                                       transferAttempts, (unsigned)dstFmt, burned2 ? @"yes" : @"no", (unsigned long)text.length, (int)fdStatus2, (int)sbStatus2);
+                            if (burned2) CFRelease(burned2);
+                            if (sb2) CFRelease(sb2);
+                            if (fd2) CFRelease(fd2);
+                        }
+                        CVPixelBufferRelease(dst);
+                    }
+                }
             }
         }
         CFRelease((CFTypeRef)raw);
