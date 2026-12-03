@@ -256,6 +256,10 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     BOOL _restoreStockBackgroundAuto;
     NSTimeInterval _nextStandbyFrame;
     BOOL _announcedVisibleSource;
+    NSMutableArray<PiPSubStopCompletion> *_seekCompletions;
+    double _seekTarget;
+    CFTimeInterval _seekDeadline;
+    BOOL _seeking;
 }
 
 - (void)dealloc {
@@ -333,7 +337,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         CVPixelBufferRelease(frame);
         return NO;
     }
-    if (independent) caption = self.player.isPlayingAd ? nil : [_timeline textAtTime:frameTime];
+    if (independent) caption = self.player.isPlayingAd ? nil : [_timeline textForVideoFrameAtTime:frameTime];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     id<AVQueuedSampleBufferRendering> renderer = self.videoView.displayLayer;
@@ -370,7 +374,8 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
             _lastReadbackFrame = CVPixelBufferRetain(frame);
         } else if (!_loggedIndependentFrame) {
             _loggedIndependentFrame = YES;
-            PiPSubLog(@"First frame from independent video decoder");
+            PiPSubLog([NSString stringWithFormat:@"First frame from independent video decoder (frame/playhead %.0f ms)",
+                (frameTime - mediaTime) * 1000]);
         }
         if (_loggedVideoStall) {
             _loggedVideoStall = NO;
@@ -589,12 +594,18 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 
 - (double)mediaTime {
     YTPlayerViewController *player = self.player;
+    double playerTime = NAN;
     if ([player respondsToSelector:@selector(currentVideoMediaTime)]) {
-        double seconds = [player currentVideoMediaTime];
-        if (isfinite(seconds) && seconds >= 0) return seconds;
+        playerTime = [player currentVideoMediaTime];
+        if (playerTime < 0) playerTime = NAN;
     }
     CMTimebaseRef timebase = self.sourceLayer.controlTimebase;
-    return timebase ? CMTimeGetSeconds(CMTimebaseGetTime(timebase)) : NAN;
+    double rendererTime = timebase ? CMTimeGetSeconds(CMTimebaseGetTime(timebase)) : NAN;
+    // An aligned renderer timebase advances continuously even between player status updates.
+    if (isfinite(rendererTime) && rendererTime >= 0 &&
+        (!isfinite(playerTime) || (CMTimebaseGetEffectiveRate(timebase) > 0 &&
+                                   fabs(rendererTime - playerTime) <= 0.12))) return rendererTime;
+    return playerTime;
 }
 
 - (NSString *)visibleCaptionText {
@@ -622,13 +633,19 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     CFTimeInterval now = CACurrentMediaTime();
     YTPlayerViewController *player = self.player;
     double mediaTime = [self mediaTime];
+    if (_seeking) {
+        if ((!isfinite(mediaTime) || fabs(mediaTime - _seekTarget) > 0.65) && now < _seekDeadline) return;
+        PiPSubLog([NSString stringWithFormat:@"PiP seek reached %.2f (target %.2f)", mediaTime, _seekTarget]);
+        [self updatePlaybackClockAtTime:mediaTime];
+        [self finishSeek];
+    }
     if (now >= _nextCaptionRefresh) {
         [self refreshCaptions];
         _nextCaptionRefresh = now + 0.25;
     }
     NSString *text = nil;
     if (!player.isPlayingAd) {
-        text = isfinite(mediaTime) ? [_timeline textAtTime:mediaTime] : [self visibleCaptionText];
+        text = isfinite(mediaTime) ? [_timeline textForVideoFrameAtTime:mediaTime] : [self visibleCaptionText];
     }
     [self updatePlaybackClockAtTime:mediaTime];
     if (self.automatic && !self.requestedStart && !self.active) {
@@ -680,6 +697,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 
 - (void)finish {
     [self restoreAutomaticStart];
+    [self finishSeek];
     NSArray<PiPSubStopCompletion> *completions = [self.stopCompletions copy];
     [self.stopCompletions removeAllObjects];
     [self.timer invalidate];
@@ -834,17 +852,55 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
 }
 
+- (void)finishSeek {
+    if (!_seeking) return;
+    _seeking = NO;
+    NSArray<PiPSubStopCompletion> *completions = [_seekCompletions copy];
+    [_seekCompletions removeAllObjects];
+    [self.controller invalidatePlaybackState];
+    for (PiPSubStopCompletion completion in completions) completion();
+}
+
+- (void)seekBy:(double)seconds completion:(PiPSubStopCompletion)completion {
+    YTPlayerViewController *player = self.player;
+    if (!self.active || self.stopping || ![player respondsToSelector:@selector(seekToTime:)] || !isfinite(seconds)) {
+        completion();
+        return;
+    }
+    double position = _seeking ? _seekTarget : [self mediaTime];
+    if (!isfinite(position)) {
+        completion();
+        return;
+    }
+    double target = MAX(0, position + seconds);
+    if ([player respondsToSelector:@selector(currentVideoTotalMediaTime)]) {
+        double duration = [player currentVideoTotalMediaTime];
+        // Stay inside the video so an end-of-clip skip does not dismiss PiP.
+        if (isfinite(duration) && duration > 0) target = MIN(target, MAX(0, duration - 0.05));
+    }
+    if (!_seekCompletions) _seekCompletions = [NSMutableArray array];
+    [_seekCompletions addObject:completion];
+    _seekTarget = target;
+    _seekDeadline = CACurrentMediaTime() + 1.5;
+    _seeking = YES;
+    [_feed reset];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    id<AVQueuedSampleBufferRendering> output = self.videoView.displayLayer;
+    if (@available(iOS 17.0, *)) output = self.videoView.displayLayer.sampleBufferRenderer;
+    [output flush];
+#pragma clang diagnostic pop
+    PiPSubLog([NSString stringWithFormat:@"PiP seek %.2f to %.2f", position, target]);
+    [player seekToTime:target];
+}
+
 - (void)pictureInPictureController:(AVPictureInPictureController *)controller skipByInterval:(CMTime)interval
                 completionHandler:(void (^)(void))completion {
-    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
-    if ([delegate respondsToSelector:_cmd]) {
-        [delegate pictureInPictureController:self.stockController skipByInterval:interval completionHandler:completion];
+    double seconds = CMTimeGetSeconds(interval);
+    if ([NSThread isMainThread]) {
+        [self seekBy:seconds completion:completion];
     } else {
-        double seconds = [self mediaTime] + CMTimeGetSeconds(interval);
-        if (isfinite(seconds) && [self.player respondsToSelector:@selector(seekToTime:)]) {
-            [self.player seekToTime:MAX(0, seconds)];
-        }
-        completion();
+        dispatch_async(dispatch_get_main_queue(), ^{ [self seekBy:seconds completion:completion]; });
     }
 }
 
@@ -1139,7 +1195,7 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.4, independent PiP video feed)");
+    PiPSubLog(@"=== launch === loaded (0.2.5, caption layout and native seek)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{

@@ -32,6 +32,13 @@ jobs:
             PiPCaptionTimeline.m tests/CaptionTimelineTests.m -o "$RUNNER_TEMP/caption-tests"
           "$RUNNER_TEMP/caption-tests"
 
+      - name: Test caption layout on video pixels
+        run: |
+          clang -fobjc-arc -Wall -Wextra -Werror -I. -framework Foundation -framework CoreGraphics \
+            -framework CoreText -framework CoreVideo -framework VideoToolbox PiPCaptionPainter.m \
+            tests/CaptionPainterTests.m -o "$RUNNER_TEMP/caption-painter-tests"
+          "$RUNNER_TEMP/caption-painter-tests"
+
       - name: Test independent video decoding
         run: |
           clang -fobjc-arc -Wall -Wextra -Werror -I. -framework Foundation -framework CoreMedia \

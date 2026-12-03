@@ -11,6 +11,6 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = PiPSubtitles
 $(TWEAK_NAME)_FILES = PiPSubtitles.x PiPCaptionTimeline.m PiPCaptionPainter.m PiPVideoFeed.m
 $(TWEAK_NAME)_CFLAGS = -fobjc-arc
-$(TWEAK_NAME)_FRAMEWORKS = AVFoundation AVKit UIKit CoreGraphics CoreMedia CoreVideo VideoToolbox QuartzCore
+$(TWEAK_NAME)_FRAMEWORKS = AVFoundation AVKit UIKit CoreGraphics CoreText CoreMedia CoreVideo VideoToolbox QuartzCore
 
 include $(THEOS_MAKE_PATH)/tweak.mk

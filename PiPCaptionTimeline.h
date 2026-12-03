@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL hasCues;
 - (instancetype)initWithCues:(NSArray<PiPCaptionCue *> *)cues;
 - (nullable NSString *)textAtTime:(double)time;
+- (nullable NSString *)textForVideoFrameAtTime:(double)time;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -1,7 +1,9 @@
 #import "PiPCaptionPainter.h"
-#import <UIKit/UIKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <VideoToolbox/VTPixelTransferSession.h>
+#include <math.h>
 
 static void CopyRows(uint8_t *dest, size_t destStride, const uint8_t *source, size_t sourceStride,
                      size_t rows) {
@@ -57,50 +59,90 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
         return;
     }
     if (_overlay && [_overlayText isEqualToString:caption]) return;
+    _overlay = nil;
     _overlayText = [caption copy];
-    size_t bottomMargin = (size_t)(_height * 0.09) & ~(size_t)1;
-    _stripHeight = MIN(_height - bottomMargin, (size_t)ceil(_height * 0.16)) & ~(size_t)1;
+    size_t bottomMargin = (size_t)(_height * 0.065) & ~(size_t)1;
+    _stripHeight = MIN(_height - bottomMargin, (size_t)ceil(_height * 0.18)) & ~(size_t)1;
     _stripTop = (_height - bottomMargin - _stripHeight) & ~(size_t)1;
     if (_width < 32 || _stripHeight < 8) return;
 
-    CGFloat fontSize = MAX(10, _height * 0.047);
-    UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
-    CGFloat padX = MAX(4, fontSize * 0.3);
-    CGFloat padY = MAX(1, fontSize * 0.12);
-    CGFloat maxTextWidth = _width * 0.86 - padX * 2;
-    CGFloat maxTextHeight = MIN(ceil(font.lineHeight * 2), _stripHeight - padY * 2);
-    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-    style.alignment = NSTextAlignmentCenter;
-    style.lineBreakMode = NSLineBreakByWordWrapping;
-    NSAttributedString *text = [[NSAttributedString alloc] initWithString:caption attributes:@{
-        NSFontAttributeName: font, NSForegroundColorAttributeName: UIColor.whiteColor,
-        NSParagraphStyleAttributeName: style,
-    }];
-    NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
-    CGRect measured = [text boundingRectWithSize:CGSizeMake(maxTextWidth, CGFLOAT_MAX)
-                                        options:options context:nil];
-    CGFloat textHeight = MIN(ceil(CGRectGetHeight(measured)), maxTextHeight);
-    CGFloat textWidth = textHeight > ceil(font.lineHeight) ? maxTextWidth
-                      : MIN(maxTextWidth, ceil(CGRectGetWidth(measured)) + 2);
-    CGRect textRect = CGRectMake(floor((_width - textWidth) / 2), _stripHeight - padY - textHeight,
-                                 textWidth, textHeight);
-
+    CGFloat fontSize = MAX(9, MIN(_height * 0.046, _width * 0.11));
+    CGFloat padX = ceil(fontSize * 0.42);
+    CGFloat padY = ceil(fontSize * 0.19);
+    CGFloat maxTextWidth = _width * 0.78 - padX * 2;
     NSMutableData *pixels = [NSMutableData dataWithLength:_width * _stripHeight * 4];
     CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
     CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, _width, _stripHeight, 8, _width * 4,
                                                  colors, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorRef white = CGColorCreate(colors, (CGFloat[]){ 1, 1, 1, 1 });
     CGColorSpaceRelease(colors);
-    if (!context) return;
-    CGContextTranslateCTM(context, 0, _stripHeight);
-    CGContextScaleCTM(context, 1, -1);
-    UIGraphicsPushContext(context);
-    [[UIColor colorWithWhite:0 alpha:0.78] setFill];
-    CGRect background = CGRectInset(textRect, -padX, -padY);
-    [[UIBezierPath bezierPathWithRoundedRect:background cornerRadius:MAX(2, fontSize * 0.14)] fill];
-    [text drawWithRect:textRect options:options | NSStringDrawingTruncatesLastVisibleLine context:nil];
-    UIGraphicsPopContext();
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
+    if (!context || !font || !white) {
+        if (context) CGContextRelease(context);
+        if (font) CFRelease(font);
+        if (white) CGColorRelease(white);
+        return;
+    }
+    NSDictionary *attributes = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)white,
+    };
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:caption attributes:attributes];
+    CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    NSAttributedString *ellipsis = [[NSAttributedString alloc] initWithString:@"…" attributes:attributes];
+    CTLineRef token = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)ellipsis);
+    CTLineRef lines[2] = { NULL, NULL };
+    NSUInteger lineCount = 0;
+    CGFloat textWidth = 0;
+    CGFloat lineHeight = ceil(CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font));
+    NSUInteger maxLines = lineHeight * 2 + padY * 2 <= _stripHeight ? 2 : 1;
+    for (CFIndex index = 0; index < (CFIndex)text.length && lineCount < maxLines; lineCount++) {
+        CFIndex count = CTTypesetterSuggestLineBreak(typesetter, index, maxTextWidth);
+        if (!count) count = MAX(1, CTTypesetterSuggestClusterBreak(typesetter, index, maxTextWidth));
+        CTLineRef line = CTTypesetterCreateLine(typesetter, CFRangeMake(index, count));
+        if (lineCount + 1 == maxLines && index + count < (CFIndex)text.length) {
+            NSRange newline = [caption rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet
+                options:0 range:NSMakeRange(index, text.length - index)];
+            CFIndex available = newline.location == NSNotFound ? (CFIndex)text.length - index
+                                                              : (CFIndex)newline.location - index;
+            if (available > count) {
+                CTLineRef remaining = CTTypesetterCreateLine(typesetter, CFRangeMake(index, available));
+                CTLineRef truncated = CTLineCreateTruncatedLine(remaining, maxTextWidth, kCTLineTruncationEnd, token);
+                CFRelease(remaining);
+                if (truncated) {
+                    CFRelease(line);
+                    line = truncated;
+                }
+            }
+        }
+        lines[lineCount] = line;
+        CGFloat width = CTLineGetTypographicBounds(line, NULL, NULL, NULL) - CTLineGetTrailingWhitespaceWidth(line);
+        textWidth = MAX(textWidth, ceil(width));
+        index += count;
+    }
+    if (lineCount && textWidth > 0) {
+        CGFloat textX = floor((_width - textWidth) / 2);
+        CGRect box = CGRectMake(textX - padX, 0, textWidth + padX * 2, lineHeight * lineCount + padY * 2);
+        CGFloat radius = MAX(2, fontSize * 0.10);
+        CGPathRef background = CGPathCreateWithRoundedRect(box, radius, radius, NULL);
+        CGContextSetRGBFillColor(context, 0, 0, 0, 0.61);
+        CGContextAddPath(context, background);
+        CGContextFillPath(context);
+        CGPathRelease(background);
+        CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+        for (NSUInteger i = 0; i < lineCount; i++) {
+            CGFloat baseline = padY + ceil(CTFontGetDescent(font)) + (lineCount - 1 - i) * lineHeight;
+            CGContextSetTextPosition(context, textX, baseline);
+            CTLineDraw(lines[i], context);
+        }
+        _overlay = pixels;
+    }
+    for (NSUInteger i = 0; i < lineCount; i++) CFRelease(lines[i]);
+    CFRelease(token);
+    CFRelease(typesetter);
+    CFRelease(font);
+    CGColorRelease(white);
     CGContextRelease(context);
-    _overlay = pixels;
 }
 
 - (void)paintBGRA:(CVPixelBufferRef)frame overlay:(const uint8_t *)overlay {

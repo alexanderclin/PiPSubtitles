@@ -35,6 +35,24 @@ int main(void) {
         Expect([timeline textAtTime:2.2], @"Hello");
         Expect([timeline textAtTime:15.1], @"Line one\nLine two");
         Expect([timeline textAtTime:NAN], nil);
+
+        PiPCaptionTimeline *rolling = [[PiPCaptionTimeline alloc] initWithCues:@[
+            Cue(10, 12.4, @"though"),
+            Cue(10.26, 12.4, @"you"),
+            Cue(10.64, 12.4, @"can't"),
+            Cue(11.10, 12.4, @"have"),
+            Cue(11.35, 12.4, @","),
+            Cue(14, 15, @"A new line"),
+        ]];
+        Expect([rolling textAtTime:10.59], @"though you");
+        Expect([rolling textAtTime:10.68], @"though you can't");
+        Expect([rolling textAtTime:11.40], @"though you can't have,");
+        Expect([rolling textAtTime:12.41], nil);
+        Expect([rolling textForVideoFrameAtTime:10.50], @"though you");
+        Expect([rolling textForVideoFrameAtTime:10.54], @"though you can't");
+        Expect([rolling textForVideoFrameAtTime:13.8], nil);
+        Expect([rolling textForVideoFrameAtTime:13.90], @"A new line");
+        Expect([rolling textForVideoFrameAtTime:NAN], nil);
     }
     return 0;
 }

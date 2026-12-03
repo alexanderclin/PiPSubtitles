@@ -16,8 +16,14 @@
 @end
 
 static BOOL IsShortFragment(PiPCaptionCue *cue) {
-    return cue && cue.end - cue.start <= 1.0 && cue.text.length <= 24 &&
+    return cue && cue.text.length <= 24 && ![cue.text hasPrefix:@"["] &&
         [cue.text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound;
+}
+
+static NSString *JoinFragments(NSString *before, NSString *after) {
+    unichar first = [after characterAtIndex:0];
+    BOOL punctuation = [@".,!?;:%…)]" rangeOfString:[NSString stringWithCharacters:&first length:1]].location != NSNotFound;
+    return [NSString stringWithFormat:@"%@%@%@", before, punctuation ? @"" : @" ", after];
 }
 
 @implementation PiPCaptionTimeline {
@@ -43,28 +49,31 @@ static BOOL IsShortFragment(PiPCaptionCue *cue) {
     double *maxEnds = maxData.mutableBytes;
     PiPCaptionCue *previous = nil;
     double lineStart = 0;
-    double longestEnd = -INFINITY;
     for (NSUInteger i = 0; i < _cues.count; i++) {
         PiPCaptionCue *cue = _cues[i];
-        double gap = cue.start - previous.end;
+        double previousEnd = i ? ends[i - 1] : 0;
         NSString *line = displayText.lastObject;
         BOOL continuesLine = IsShortFragment(previous) && IsShortFragment(cue) &&
-            gap >= 0 && gap <= 0.22 && cue.start - lineStart < 3 && line.length + cue.text.length < 76;
+            cue.start - previous.start <= 0.85 && cue.start - previousEnd <= 0.22 &&
+            cue.start - lineStart < 4 && line.length + cue.text.length < 76;
         if (continuesLine) {
-            // Hold the preceding fragment through a brief word gap. Reveal new words at their own start times.
+            // YouTube word intervals often overlap. At the next word, replace the preceding
+            // version of the line while keeping context for as long as its cues are visible.
             ends[i - 1] = cue.start;
-            maxEnds[i - 1] = MAX(maxEnds[i - 1], cue.start);
-            longestEnd = maxEnds[i - 1];
-            line = [NSString stringWithFormat:@"%@ %@", line, cue.text];
+            ends[i] = MAX(previousEnd, cue.end);
+            line = JoinFragments(line, cue.text);
         } else {
             lineStart = cue.start;
             line = cue.text;
+            ends[i] = cue.end;
         }
         [displayText addObject:line];
-        ends[i] = cue.end;
-        longestEnd = MAX(longestEnd, cue.end);
-        maxEnds[i] = longestEnd;
         previous = cue;
+    }
+    double longestEnd = -INFINITY;
+    for (NSUInteger i = 0; i < _cues.count; i++) {
+        longestEnd = MAX(longestEnd, ends[i]);
+        maxEnds[i] = longestEnd;
     }
     _endTimes = endData;
     _maxEndTimes = maxData;
@@ -88,14 +97,28 @@ static BOOL IsShortFragment(PiPCaptionCue *cue) {
     const double *ends = _endTimes.bytes;
     const double *maxEnds = _maxEndTimes.bytes;
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    BOOL nextIsFragment = NO;
     for (NSUInteger i = lower; i > 0; i--) {
         NSUInteger index = i - 1;
         if (maxEnds[index] <= time) break;
         if (ends[index] <= time) continue;
         NSString *line = _displayText[index];
-        if (![lines containsObject:line]) [lines insertObject:line atIndex:0];
-        if (lines.count == 3) break;
+        if ([lines containsObject:line]) continue;
+        BOOL isFragment = IsShortFragment(_cues[index]);
+        if (isFragment && nextIsFragment) {
+            if (line.length + lines[0].length > 76) break;
+            lines[0] = JoinFragments(line, lines[0]);
+        } else {
+            if (lines.count == 2) break;
+            [lines insertObject:line atIndex:0];
+        }
+        nextIsFragment = isFragment;
     }
     return lines.count ? [lines componentsJoinedByString:@"\n"] : nil;
+}
+
+- (NSString *)textForVideoFrameAtTime:(double)time {
+    // Account for the short handoff from decoding/compositing to the floating window.
+    return [self textAtTime:time + 0.12];
 }
 @end
