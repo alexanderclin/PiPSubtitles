@@ -368,6 +368,10 @@ static int PiPSub_PipelineEnqueued;
 static int PiPSub_PipelineDropped;
 static double PiPSub_PipelineTickMsTotal;
 static void PiPSub_PipelineTick(void);
+// 0.1.22: legacy diagnostic helpers (defined below %group, called from
+// the PiP-start hooks and the AVPlayer/AVPlayerItem hooks).
+static void PiPSub_LogLegacyModeOnce(void);
+static void PiPSub_DumpLegacyPlayerFromPiP(AVPictureInPictureController *pip);
 static void PiPSub_StartRefreshTimer(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_StartRefreshTimer(); });
@@ -379,6 +383,12 @@ static void PiPSub_StartRefreshTimer(void) {
         PiPSub_RefreshSnapshot();
         PiPSub_ProbeDisplayedPixelBuffer();
     }];
+    PiPSub_LogLegacyModeOnce();
+    // 0.1.22: the no-encode pipeline stays off in legacy mode — legacy
+    // PiP is a real AVPlayerLayer feed, not the sample-buffer path, and
+    // the foreign content source that crashed 0.1.21 must never be
+    // offered there either (gated in PiPSub_NewContentSource too).
+    if (LegacyPiP()) return;
     // 0.1.21: the no-encode pipeline runs at ~30fps while PiP is
     // active, driven by the same main-runloop timer mechanism as the
     // refresh timer (which provably fires during PiP).
@@ -1206,7 +1216,7 @@ static CVPixelBufferRef PiPSub_PipelineTransferTo420v(CVPixelBufferRef src, size
 }
 
 static void PiPSub_PipelineTick(void) {
-    if (!PiPSub_PiPActive || !PiPSub_OwnLayer) return;
+    if (!PiPSub_PiPActive || !PiPSub_OwnLayer || LegacyPiP()) return;
     id view = PiPSub_RenderingView;
     if (!view || ![view respondsToSelector:@selector(copyDisplayedPixelBuffer)]) return;
     if (PiPSub_LastRendererPTS < 0) return;
@@ -1535,6 +1545,13 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
     PiPSub_NewContentSourceFn orig = (PiPSub_NewContentSourceFn)origImp;
     id result = orig ? orig(self, _cmd) : nil;
     PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
+    // 0.1.22: in legacy mode never offer the foreign source — legacy
+    // PiP is built on the real AVPlayerLayer feed, and the 0.1.21
+    // crash showed a foreign source is fatal at PiP start.
+    if (LegacyPiP()) {
+        PiPSub_Log(@"pipeline: legacy mode, keeping original content source");
+        return result;
+    }
     // 0.1.21: from-birth source on the tweak's OWN fresh display layer.
     // The live swap onto HAM's already-owned layer crashed PiP in
     // 0.1.14/0.1.15, and the pre-start swap never fired because the host
@@ -1667,6 +1684,112 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
     return burned;
 }
 
+// ------------------------------------------------- legacy diagnostic ---
+// 0.1.22: legacy mode (YouPiP CompatibilityModeKey) forces playback
+// onto MLAVPlayer/AVPlayer with an AVPlayerLayer PiP feed. The whole
+// legacy-subtitle idea stands or falls on what the player item
+// carries: if its asset already has a legible media selection group,
+// the player renders those subtitles in PiP for free; if not, a
+// subtitle track must be synthesized and attached. Dump everything
+// that decides that — asset class/URL, asset tracks, media selection
+// groups and the selected option in each, item tracks — once per item,
+// plus once at PiP start from the PiP controller's own player layer.
+// Read-only: nothing is replaced or selected here.
+static AVPlayerItem *PiPSub_LastDumpedItem;
+static NSTimeInterval PiPSub_LastDumpTime;
+static void PiPSub_DumpPlayerItem(AVPlayerItem *item, NSString *context) {
+    if (!item) {
+        PiPSub_Log(@"legacy diag [%@]: item=(nil)", context);
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (item == PiPSub_LastDumpedItem && now - PiPSub_LastDumpTime < 10.0) return;
+    PiPSub_LastDumpedItem = item;
+    PiPSub_LastDumpTime = now;
+    @try {
+        AVAsset *asset = item.asset;
+        PiPSub_Log(@"legacy diag [%@]: item=%p %@ status=%ld asset=%p %@ duration=%.2f",
+                   context, item, NSStringFromClass([item class]), (long)item.status,
+                   asset, asset ? NSStringFromClass([asset class]) : @"(nil)",
+                   asset ? CMTimeGetSeconds(asset.duration) : -1.0);
+        if ([asset isKindOfClass:[AVURLAsset class]]) {
+            PiPSub_Log(@"legacy diag [%@]: asset URL=%@", context, ((AVURLAsset *)asset).URL);
+        }
+        for (AVAssetTrack *track in asset.tracks) {
+            NSMutableArray *subs = [NSMutableArray array];
+            for (id fd in track.formatDescriptions) {
+                CMFormatDescriptionRef fdr = (__bridge CMFormatDescriptionRef)fd;
+                OSType st = CMFormatDescriptionGetMediaSubType(fdr);
+                [subs addObject:[NSString stringWithFormat:@"%c%c%c%c",
+                                 (char)((st >> 24) & 0xFF), (char)((st >> 16) & 0xFF),
+                                 (char)((st >> 8) & 0xFF), (char)(st & 0xFF)]];
+            }
+            PiPSub_Log(@"legacy diag [%@]: asset track id=%d type=%@ enabled=%d formats=%@",
+                       context, (int)track.trackID, track.mediaType, track.enabled ? 1 : 0,
+                       [subs componentsJoinedByString:@","]);
+        }
+        for (NSString *characteristic in @[AVMediaCharacteristicAudible, AVMediaCharacteristicLegible, AVMediaCharacteristicVisual]) {
+            AVMediaSelectionGroup *group = [asset mediaSelectionGroupForMediaCharacteristic:characteristic];
+            if (!group) {
+                PiPSub_Log(@"legacy diag [%@]: group %@ = (none)", context, characteristic);
+                continue;
+            }
+            AVMediaSelectionOption *selected = [item selectedMediaOptionInMediaSelectionGroup:group];
+            PiPSub_Log(@"legacy diag [%@]: group %@ options=%lu selected=%@",
+                       context, characteristic, (unsigned long)group.options.count,
+                       selected ? selected.displayName : @"(none)");
+            for (AVMediaSelectionOption *opt in group.options) {
+                PiPSub_Log(@"legacy diag [%@]:   option name=%@ lang=%@ type=%@ playable=%d",
+                           context, opt.displayName, opt.extendedLanguageTag, opt.mediaType,
+                           opt.playable ? 1 : 0);
+            }
+        }
+        for (AVPlayerItemTrack *itrack in item.tracks) {
+            AVAssetTrack *at = itrack.assetTrack;
+            PiPSub_Log(@"legacy diag [%@]: item track id=%d type=%@ enabled=%d",
+                       context, (int)at.trackID, at.mediaType, itrack.enabled ? 1 : 0);
+        }
+        if (item.error) PiPSub_Log(@"legacy diag [%@]: item error=%@", context, item.error);
+    } @catch (id ex) {
+        PiPSub_Log(@"legacy diag [%@]: exception: %@", context, ex);
+    }
+}
+
+static void PiPSub_DumpLegacyPlayerFromPiP(AVPictureInPictureController *pip) {
+    if (!LegacyPiP() || !pip) return;
+    @try {
+        id source = nil;
+        if ([pip respondsToSelector:@selector(contentSource)]) {
+            source = ((id (*)(id, SEL))objc_msgSend)(pip, @selector(contentSource));
+        }
+        id playerLayer = nil;
+        if (source && [source respondsToSelector:@selector(playerLayer)]) {
+            playerLayer = ((id (*)(id, SEL))objc_msgSend)(source, @selector(playerLayer));
+        }
+        AVPlayer *player = nil;
+        if (playerLayer && [playerLayer respondsToSelector:@selector(player)]) {
+            player = ((AVPlayer *(*)(id, SEL))objc_msgSend)(playerLayer, @selector(player));
+        }
+        PiPSub_Log(@"legacy diag [pip-start]: pip=%p source=%p %@ playerLayer=%p %@ player=%p %@",
+                   pip, source, source ? NSStringFromClass([source class]) : @"(nil)",
+                   playerLayer, playerLayer ? NSStringFromClass([playerLayer class]) : @"(nil)",
+                   player, player ? NSStringFromClass([player class]) : @"(nil)");
+        if (player) PiPSub_DumpPlayerItem(player.currentItem, @"pip-start");
+    } @catch (id ex) {
+        PiPSub_Log(@"legacy diag [pip-start]: exception: %@", ex);
+    }
+}
+
+static void PiPSub_LogLegacyModeOnce(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    PiPSub_Log(@"legacy diag: LegacyPiP=%d MLAVPlayer=%@ MLPIPController=%@",
+               LegacyPiP() ? 1 : 0,
+               NSClassFromString(@"MLAVPlayer") ? @"present" : @"(absent)",
+               NSClassFromString(@"MLPIPController") ? @"present" : @"(absent)");
+}
+
 %group PiPSubtitles
 
 %hook AVSampleBufferDisplayLayer
@@ -1678,6 +1801,36 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
         CFRelease(burned);
     } else {
         %orig;
+    }
+}
+
+%end
+
+// 0.1.22: legacy diagnostic — inspect every player item created while
+// legacy mode is on, and every item assigned to a player. Read-only.
+%hook AVPlayerItem
+
+- (instancetype)initWithAsset:(AVAsset *)asset {
+    self = %orig;
+    if (self && LegacyPiP()) PiPSub_DumpPlayerItem(self, @"initWithAsset");
+    return self;
+}
+
+- (instancetype)initWithURL:(NSURL *)URL {
+    self = %orig;
+    if (self && LegacyPiP()) PiPSub_DumpPlayerItem(self, @"initWithURL");
+    return self;
+}
+
+%end
+
+%hook AVPlayer
+
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)playerItem {
+    %orig;
+    if (LegacyPiP()) {
+        PiPSub_Log(@"legacy diag [replace]: player=%p %@ item=%p", self, NSStringFromClass([self class]), playerItem);
+        PiPSub_DumpPlayerItem(playerItem, @"replace");
     }
 }
 
@@ -1732,6 +1885,7 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
     PiPSub_PiPController = pictureInPictureController;
     PiPSub_TrySwapContentSource();
     PiPSub_Log(@"PiP started (via MLPIPControllerImpl delegate, legacy=%d)", LegacyPiP() ? 1 : 0);
+    PiPSub_DumpLegacyPlayerFromPiP(pictureInPictureController);
     PiPSub_StartRefreshTimer();
 }
 
@@ -1761,6 +1915,7 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
     PiPSub_PiPController = pictureInPictureController;
     PiPSub_TrySwapContentSource();
     PiPSub_Log(@"PiP started (via MLPIPController delegate, legacy=%d)", LegacyPiP() ? 1 : 0);
+    PiPSub_DumpLegacyPlayerFromPiP(pictureInPictureController);
     PiPSub_StartRefreshTimer();
 }
 
