@@ -1242,7 +1242,8 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
         if (transferAttempts < 3 && !transferSessionFailed) {
             NSArray<NSDictionary *> *snap2 = nil;
             @synchronized (PiPSub_Lock) { snap2 = PiPSub_Snapshot; }
-            if (snap2.count > 0 && @available(iOS 16.0, *)) {
+            if (snap2.count > 0) {
+             if (@available(iOS 16.0, *)) {
                 transferAttempts++;
                 VTPixelTransferSessionRef transferSession = (VTPixelTransferSessionRef)transferSessionOpaque;
                 if (!transferSession) {
@@ -1335,6 +1336,7 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
                         CVPixelBufferRelease(dst);
                     }
                 }
+            }
             }
         }
         CFRelease((CFTypeRef)raw);
