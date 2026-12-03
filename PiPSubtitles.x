@@ -719,7 +719,8 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     if (_seeking && _seekIssued) {
         BOOL reached = isfinite(mediaTime) && mediaTime >= _seekTarget - 0.75 && mediaTime <= _seekTarget + 3 &&
             (fabs(mediaTime - _seekOrigin) > 1 || fabs(_seekTarget - _seekOrigin) <= 2);
-        if (_seekCompletions.count && (reached || now >= _seekAcknowledgmentDeadline)) {
+        BOOL clockSettled = reached || now >= _seekAcknowledgmentDeadline;
+        if (_seekCompletions.count && clockSettled) {
             NSUInteger revision = _seekRevision;
             [self updatePlaybackClockAtTime:mediaTime];
             [self acknowledgeSeek];
@@ -732,7 +733,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         CVPixelBufferRef frame = [_feed copyFrameAtTime:requested presentationTime:&decodedTime];
         BOOL hasVideo = frame != NULL;
         if (frame) CVPixelBufferRelease(frame);
-        if (_resumeAfterSeek && !_retriedSeekPlayback && now >= _seekResumeAt &&
+        if (_resumeAfterSeek && !_retriedSeekPlayback && clockSettled && now >= _seekResumeAt &&
             ([self youtubePlaybackPaused] || _feed.packetCount == _seekPacketsBefore)) {
             _retriedSeekPlayback = YES;
             [self resumeYouTubeAfterSeek];
