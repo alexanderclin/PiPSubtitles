@@ -371,6 +371,11 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     return nil;
 }
 
+- (BOOL)hasDisplayableFrame {
+    if (@available(iOS 17.4, *)) return self.videoView.displayLayer.readyForDisplay;
+    return _lastFrame != NULL;
+}
+
 - (void)createControllerAfterPreroll {
     if (self.controller || !_lastFrame || CGSizeEqualToSize(_presentationSize, CGSizeZero)) return;
     AVPictureInPictureControllerContentSource *source = nil;
@@ -390,7 +395,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     self.controller.requiresLinearPlayback = self.stockController.requiresLinearPlayback;
     [self.controller invalidatePlaybackState];
     PiPSubLog([NSString stringWithFormat:@"Media PiP controller created (size %.0fx%.0f, ready %@)",
-               _presentationSize.width, _presentationSize.height, layer.readyForDisplay ? @"yes" : @"no"]);
+               _presentationSize.width, _presentationSize.height, [self hasDisplayableFrame] ? @"yes" : @"no"]);
 }
 
 - (void)makePresentationViewVisible {
@@ -426,7 +431,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     _deadline = CACurrentMediaTime() + 4;
     AVPictureInPictureController *controller = self.controller;
     PiPSubLog([NSString stringWithFormat:@"Requesting media PiP (visible %@, ready %@, possible %@, paused %@)",
-        _announcedVisibleSource ? @"yes" : @"no", self.videoView.displayLayer.readyForDisplay ? @"yes" : @"no",
+        _announcedVisibleSource ? @"yes" : @"no", [self hasDisplayableFrame] ? @"yes" : @"no",
         controller.pictureInPicturePossible ? @"yes" : @"no", _paused ? @"yes" : @"no"]);
     if ([controller respondsToSelector:@selector(startPictureInPictureWithCompletionHandler:)]) {
         __weak PiPSubSession *weakSelf = self;
@@ -557,7 +562,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
             [self createControllerAfterPreroll];
             _nextStandbyFrame = now + 1.0 / 6.0;
         }
-        if (!self.automaticArmed && self.videoView.displayLayer.readyForDisplay && self.controller.pictureInPicturePossible) {
+        if (!self.automaticArmed && [self hasDisplayableFrame] && self.controller.pictureInPicturePossible) {
             [self armAutomaticStart];
         }
         if (!self.automaticArmed && now > _deadline) {
@@ -573,7 +578,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     if (!self.requestedStart && !_announcedVisibleSource) {
         // Give Core Animation a run-loop turn after putting the source above the original.
         [self makePresentationViewVisible];
-    } else if (!self.requestedStart && self.videoView.displayLayer.readyForDisplay &&
+    } else if (!self.requestedStart && [self hasDisplayableFrame] &&
                self.controller.pictureInPicturePossible) {
         [self requestMediaPiP];
     }
