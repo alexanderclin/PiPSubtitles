@@ -1358,8 +1358,13 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
                                     PiPSub_Log(@"pixel probe: encode setup begin (software encoder)");
                                     CFMutableDictionaryRef encSpec = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
                                     if (encSpec) {
-                                        CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
-                                        CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
+                                        // Encoder-spec keys are iOS 17.4+ API;
+                                        // the device runs newer, but the target
+                                        // is iOS 15, so guard them.
+                                        if (@available(iOS 17.4, *)) {
+                                            CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
+                                            CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
+                                        }
                                     }
                                     OSStatus cs = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)w, (int32_t)h, kCMVideoCodecType_H264,
                                                                              encSpec, NULL, NULL, PiPSub_EncodeCallback, NULL, &PiPSub_EncodeSession);
