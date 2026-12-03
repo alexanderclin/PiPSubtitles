@@ -6,13 +6,15 @@ PiPSubtitles is a standalone dylib for YouTube with YouPiP, including apps run t
 
 1. Enable YouPiP. Keep **Legacy PiP** or **Compatibility Mode** off.
 2. In LiveContainer, import the matching `PiPSubtitles.dylib` into YouTube's app-specific tweak folder. Replace any earlier copy of PiPSubtitles in that folder and use a single copy of YouPiP.
-3. Open a captioned video, turn on **CC**, and wait for a caption to appear. Swipe Home with automatic PiP enabled, or tap YouPiP's in-player button.
+3. Open a captioned video, turn on **CC**, and wait for a caption to appear. Tap YouPiP's in-player button. To test swiping Home with the button enabled, also turn on **Unrestricted PiP Activation** in YouPiP.
 
 This implementation uses AVKit's standard media PiP, with system playback, close, and return controls. Captions are drawn near the bottom of the video in up to two lines. Legacy PiP and videos with CC off use YouPiP's ordinary window. iOS 15 supports standard 8-bit pixel formats. Other decoded pixel formats require iOS 16 or later for conversion.
 
-## Automatic PiP and playback controls in 0.2.2
+## Automatic PiP and playback controls
 
 While YouTube is playing with CC enabled, the tweak prepares the media PiP layer for the Home gesture. It takes over automatic PiP only after the first video frame is ready and AVKit reports the window can start. It restores YouTube's automatic PiP settings when that session ends. The manual button uses the same session. Playback commands from AVKit are forwarded to the original YouTube player.
+
+Version 0.2.3 waits for the first captioned video surface to display, gives AVKit the frame's presentation size, and makes the surface visible for the transition into the floating window. The startup log records the request state and AVKit's result when available.
 
 ## What changed in 0.2.0
 

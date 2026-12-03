@@ -24,6 +24,14 @@
 @property (nonatomic) BOOL canStartAutomaticallyWhenEnteringBackground;
 - (void)startPictureInPictureWithCompletionHandler:(void (^)(NSError *))completion;
 - (void)stopPictureInPictureWithCompletionHandler:(void (^)(void))completion;
+- (void)sampleBufferDisplayLayerRenderSizeDidChangeToSize:(CGSize)size;
+- (void)sampleBufferDisplayLayerDidAppear;
+@end
+
+@interface AVPictureInPictureControllerContentSource (PiPSubtitles)
+- (instancetype)initWithSampleBufferDisplayLayer:(AVSampleBufferDisplayLayer *)layer
+                               initialRenderSize:(CGSize)size
+                                playbackDelegate:(id<AVPictureInPictureSampleBufferPlaybackDelegate>)delegate;
 @end
 
 static void PiPSubLog(NSString *message) {
@@ -171,6 +179,7 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 - (void)beginFallback:(NSString *)reason;
 - (void)finish;
 - (void)startAfterEnteringBackground;
+- (void)makePresentationViewVisible;
 @end
 
 static PiPSubSession *PiPSubCurrentSession;
@@ -186,6 +195,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     CFTimeInterval _lastFrameAt;
     double _lastFrameMediaTime;
     CVPixelBufferRef _lastFrame;
+    CGSize _presentationSize;
     PiPCaptionPainter *_painter;
     NSString *_lastCaption;
     CMTimebaseRef _clock;
@@ -195,6 +205,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     BOOL _restoreStockInlineAuto;
     BOOL _restoreStockBackgroundAuto;
     NSTimeInterval _nextStandbyFrame;
+    BOOL _announcedVisibleSource;
 }
 
 - (void)dealloc {
@@ -276,9 +287,10 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
     CMVideoFormatDescriptionRef format = NULL;
     CMSampleBufferRef sample = NULL;
+    CGSize size = CGSizeZero;
     if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, displayBuffer, &format) == noErr) {
-        // The image already corresponds to the player playhead. Avoid applying a second clock.
-        CMSampleTimingInfo timing = { kCMTimeInvalid, CMTimebaseGetTime(_clock), kCMTimeInvalid };
+        size = CMVideoFormatDescriptionGetPresentationDimensions(format, true, true);
+        CMSampleTimingInfo timing = { CMTimeMake(1, 30), CMTimebaseGetTime(_clock), kCMTimeInvalid };
         CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, displayBuffer, format, &timing, &sample);
     }
     if (format) CFRelease(format);
@@ -292,6 +304,12 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         else PiPSubLog(@"First VIDEO frame enqueued");
         _lastFrame = frame;
         _lastCaption = [caption copy];
+        if (!CGSizeEqualToSize(size, _presentationSize)) {
+            _presentationSize = size;
+            if ([self.controller respondsToSelector:@selector(sampleBufferDisplayLayerRenderSizeDidChangeToSize:)]) {
+                [self.controller sampleBufferDisplayLayerRenderSizeDidChangeToSize:size];
+            }
+        }
         _lastFrameAt = CACurrentMediaTime();
         _lastFrameMediaTime = mediaTime;
         if (caption.length && !_loggedCaption) {
@@ -329,10 +347,12 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     _painter = [PiPCaptionPainter new];
     self.videoView = [[PiPSubVideoView alloc] initWithFrame:anchor.frame];
     self.videoView.userInteractionEnabled = NO;
+    self.videoView.accessibilityElementsHidden = YES;
+    self.videoView.opaque = YES;
     self.videoView.translatesAutoresizingMaskIntoConstraints = NO;
     self.videoView.displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
     self.videoView.displayLayer.controlTimebase = _clock;
-    // Behind YouTube's opaque video, while still in the view hierarchy for AVKit.
+    // Keep speculative preroll behind YouTube's video until it is selected as the source.
     [anchor.superview insertSubview:self.videoView belowSubview:anchor];
     [NSLayoutConstraint activateConstraints:@[
         [self.videoView.leadingAnchor constraintEqualToAnchor:anchor.leadingAnchor],
@@ -341,7 +361,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         [self.videoView.bottomAnchor constraintEqualToAnchor:anchor.bottomAnchor],
     ]];
     self.stopCompletions = [NSMutableArray array];
-    _deadline = CACurrentMediaTime() + (self.automatic ? 3 : 1.5);
+    _deadline = CACurrentMediaTime() + (self.automatic ? 3 : 2);
     __weak PiPSubSession *weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:1.0 / 30.0 repeats:YES block:^(NSTimer *timer) {
         [weakSelf tick];
@@ -351,13 +371,70 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (void)createControllerAfterPreroll {
-    if (self.controller || !_lastFrame) return;
-    AVPictureInPictureControllerContentSource *source = [[AVPictureInPictureControllerContentSource alloc]
-        initWithSampleBufferDisplayLayer:self.videoView.displayLayer playbackDelegate:self];
+    if (self.controller || !_lastFrame || CGSizeEqualToSize(_presentationSize, CGSizeZero)) return;
+    AVPictureInPictureControllerContentSource *source = nil;
+    AVSampleBufferDisplayLayer *layer = self.videoView.displayLayer;
+    if ([AVPictureInPictureControllerContentSource instancesRespondToSelector:
+         @selector(initWithSampleBufferDisplayLayer:initialRenderSize:playbackDelegate:)]) {
+        source = [[AVPictureInPictureControllerContentSource alloc]
+            initWithSampleBufferDisplayLayer:layer initialRenderSize:_presentationSize playbackDelegate:self];
+    }
+    if (!source) {
+        source = [[AVPictureInPictureControllerContentSource alloc]
+            initWithSampleBufferDisplayLayer:layer playbackDelegate:self];
+    }
     self.controller = [[AVPictureInPictureController alloc] initWithContentSource:source];
     self.controller.delegate = self;
     self.controller.canStartPictureInPictureAutomaticallyFromInline = NO;
     self.controller.requiresLinearPlayback = self.stockController.requiresLinearPlayback;
+    [self.controller invalidatePlaybackState];
+    PiPSubLog([NSString stringWithFormat:@"Media PiP controller created (size %.0fx%.0f, ready %@)",
+               _presentationSize.width, _presentationSize.height, layer.readyForDisplay ? @"yes" : @"no"]);
+}
+
+- (void)makePresentationViewVisible {
+    if (_announcedVisibleSource || !self.controller || !self.videoView.displayLayer.readyForDisplay) return;
+    UIView *anchor = self.anchorView;
+    UIView *parent = anchor.superview;
+    if (!parent || parent != self.videoView.superview) return;
+    [parent insertSubview:self.videoView aboveSubview:anchor];
+    [parent layoutIfNeeded];
+    AVPictureInPictureController *controller = self.controller;
+    if ([controller respondsToSelector:@selector(sampleBufferDisplayLayerRenderSizeDidChangeToSize:)]) {
+        [controller sampleBufferDisplayLayerRenderSizeDidChangeToSize:_presentationSize];
+    }
+    if ([controller respondsToSelector:@selector(sampleBufferDisplayLayerDidAppear)]) {
+        [controller sampleBufferDisplayLayerDidAppear];
+    }
+    [controller invalidatePlaybackState];
+    _announcedVisibleSource = YES;
+}
+
+- (void)requestMediaPiP {
+    self.requestedStart = YES;
+    _deadline = CACurrentMediaTime() + 4;
+    AVPictureInPictureController *controller = self.controller;
+    PiPSubLog([NSString stringWithFormat:@"Requesting media PiP (visible %@, ready %@, possible %@, paused %@)",
+        _announcedVisibleSource ? @"yes" : @"no", self.videoView.displayLayer.readyForDisplay ? @"yes" : @"no",
+        controller.pictureInPicturePossible ? @"yes" : @"no", _paused ? @"yes" : @"no"]);
+    if ([controller respondsToSelector:@selector(startPictureInPictureWithCompletionHandler:)]) {
+        __weak PiPSubSession *weakSelf = self;
+        [controller startPictureInPictureWithCompletionHandler:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PiPSubSession *session = weakSelf;
+                if (!session || session.stopping || session.active) return;
+                if (error) {
+                    PiPSubLog([NSString stringWithFormat:@"Media PiP start result %@/%ld",
+                        error.domain, (long)error.code]);
+                    [session beginFallback:error.localizedDescription];
+                } else {
+                    PiPSubLog(@"AVKit completed the media PiP start request");
+                }
+            });
+        }];
+    } else {
+        [controller startPictureInPicture];
+    }
 }
 
 - (void)updatePlaybackClockAtTime:(double)seconds {
@@ -404,14 +481,12 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 
 - (void)startAfterEnteringBackground {
     if (!self.automaticArmed || self.requestedStart || self.stopping || self.controller.pictureInPictureActive) return;
+    [self makePresentationViewVisible];
     if (!self.controller.pictureInPicturePossible) {
         [self beginFallback:@"Captioned PiP lost readiness during the Home gesture"];
         return;
     }
-    self.requestedStart = YES;
-    _deadline = CACurrentMediaTime() + 4;
-    PiPSubLog(@"Requesting captioned PiP after entering the background");
-    [self.controller startPictureInPicture];
+    [self requestMediaPiP];
 }
 
 - (double)mediaTime {
@@ -471,7 +546,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
             [self createControllerAfterPreroll];
             _nextStandbyFrame = now + 1.0 / 6.0;
         }
-        if (!self.automaticArmed && _lastFrame && self.controller.pictureInPicturePossible) {
+        if (!self.automaticArmed && self.videoView.displayLayer.readyForDisplay && self.controller.pictureInPicturePossible) {
             [self armAutomaticStart];
         }
         if (!self.automaticArmed && now > _deadline) {
@@ -484,12 +559,16 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
     [self renderFrameAtTime:mediaTime caption:text];
     [self createControllerAfterPreroll];
-    if (!self.requestedStart && _lastFrame && self.controller.pictureInPicturePossible) {
-        self.requestedStart = YES;
-        _deadline = now + 4;
-        [self.controller startPictureInPicture];
-    } else if (!self.active && now > _deadline) {
-        [self beginFallback:_lastFrame ? @"AVKit did not start the caption view" : @"No usable video frame"];
+    if (!self.requestedStart && !_announcedVisibleSource) {
+        // Give Core Animation a run-loop turn after putting the source above the original.
+        [self makePresentationViewVisible];
+    } else if (!self.requestedStart && self.controller.pictureInPicturePossible) {
+        [self requestMediaPiP];
+    }
+    if (!self.active && now > _deadline) {
+        NSString *reason = self.requestedStart ? @"AVKit gave no media PiP start callback" :
+            (_lastFrame ? @"Captioned layer did not become ready for media PiP" : @"No usable video frame");
+        [self beginFallback:reason];
     } else if (self.active && ((!self.sourceView && !self.sourceLayer) ||
                (now - _lastFrameAt > 3 && fabs(mediaTime - _lastFrameMediaTime) > 2))) {
         PiPSubLog(@"Video frame capture stalled during playback");
@@ -930,18 +1009,25 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.2, native media PiP with captions)");
+    PiPSubLog(@"=== launch === loaded (0.2.3, native media PiP handoff)");
     %init;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
             PiPSubPrepareAutomaticSession();
         }];
         [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
+            PiPSubSession *session = PiPSubCurrentSession;
+            if (session.automaticArmed) [session makePresentationViewVisible];
+        }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
             __weak PiPSubSession *session = PiPSubCurrentSession;
-            PiPSubLog([NSString stringWithFormat:@"App entered background (captioned PiP armed: %@, stock controller: %@)",
-                session.automaticArmed ? @"yes" : @"no", PiPSubLatestStockController ? @"found" : @"missing"]);
+            AVPictureInPictureController *stock = PiPSubLatestStockController;
+            PiPSubLog([NSString stringWithFormat:@"App entered background (captioned PiP armed: %@, YouPiP auto: %@)",
+                session.automaticArmed ? @"yes" : @"no",
+                stock ? (PiPSubAllowsAutomaticStart(stock) ? @"allowed" : @"disabled") : @"controller missing"]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 3), dispatch_get_main_queue(), ^{
                 [session startAfterEnteringBackground];
             });
