@@ -180,6 +180,7 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 - (void)finish;
 - (void)startAfterEnteringBackground;
 - (void)makePresentationViewVisible;
+- (void)resumeStandbyPresentation;
 @end
 
 static PiPSubSession *PiPSubCurrentSession;
@@ -393,7 +394,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (void)makePresentationViewVisible {
-    if (_announcedVisibleSource || !self.controller || !self.videoView.displayLayer.readyForDisplay) return;
+    if (_announcedVisibleSource || !self.controller || !_lastFrame) return;
     UIView *anchor = self.anchorView;
     UIView *parent = anchor.superview;
     if (!parent || parent != self.videoView.superview) return;
@@ -408,6 +409,16 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
     [controller invalidatePlaybackState];
     _announcedVisibleSource = YES;
+}
+
+- (void)resumeStandbyPresentation {
+    if (!self.automatic || self.requestedStart || self.active || !_announcedVisibleSource) return;
+    UIView *anchor = self.anchorView;
+    UIView *parent = anchor.superview;
+    if (parent && parent == self.videoView.superview) {
+        [parent insertSubview:self.videoView belowSubview:anchor];
+    }
+    _announcedVisibleSource = NO;
 }
 
 - (void)requestMediaPiP {
@@ -562,7 +573,8 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     if (!self.requestedStart && !_announcedVisibleSource) {
         // Give Core Animation a run-loop turn after putting the source above the original.
         [self makePresentationViewVisible];
-    } else if (!self.requestedStart && self.controller.pictureInPicturePossible) {
+    } else if (!self.requestedStart && self.videoView.displayLayer.readyForDisplay &&
+               self.controller.pictureInPicturePossible) {
         [self requestMediaPiP];
     }
     if (!self.active && now > _deadline) {
@@ -1021,13 +1033,18 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
             PiPSubSession *session = PiPSubCurrentSession;
             if (session.automaticArmed) [session makePresentationViewVisible];
         }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
+            [PiPSubCurrentSession resumeStandbyPresentation];
+        }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
             __weak PiPSubSession *session = PiPSubCurrentSession;
             AVPictureInPictureController *stock = PiPSubLatestStockController;
             PiPSubLog([NSString stringWithFormat:@"App entered background (captioned PiP armed: %@, YouPiP auto: %@)",
                 session.automaticArmed ? @"yes" : @"no",
-                stock ? (PiPSubAllowsAutomaticStart(stock) ? @"allowed" : @"disabled") : @"controller missing"]);
+                session.automaticArmed ? @"delegated to captioned PiP" :
+                (stock ? (PiPSubAllowsAutomaticStart(stock) ? @"allowed" : @"disabled") : @"controller missing")]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 3), dispatch_get_main_queue(), ^{
                 [session startAfterEnteringBackground];
             });
