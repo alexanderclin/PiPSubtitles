@@ -816,6 +816,11 @@ static void PiPSub_HAMEnqueue(id self, SEL _cmd, id hamBuffer) {
     if (PiPSub_HAMEnqueueCount <= 5 || PiPSub_HAMEnqueueCount % 60 == 0) {
         PiPSub_LogHAMProbe([NSString stringWithFormat:@"enqueue #%lu", (unsigned long)PiPSub_HAMEnqueueCount], hamBuffer);
     }
+    // 0.1.16: probe copyDisplayedPixelBuffer from here too, not only
+    // from the PiP refresh timer, so inline playback yields copy data
+    // even if PiP itself dies instantly. The probe throttles itself to
+    // 1/s; this dispatch only schedules it.
+    dispatch_async(dispatch_get_main_queue(), ^{ PiPSub_ProbeDisplayedPixelBuffer(); });
     typedef void (*PiPSub_OrigHAMEnqueueFn)(id, SEL, id);
     PiPSub_OrigHAMEnqueueFn orig = (PiPSub_OrigHAMEnqueueFn)PiPSub_OrigHAMEnqueue;
     if (orig) orig(self, _cmd, hamBuffer);
@@ -926,22 +931,15 @@ static CALayer *PiPSub_OverlayHostLayer;
 static CATextLayer *PiPSub_OverlayTextLayer;
 static NSString *PiPSub_OverlayLastText;
 static __weak AVPictureInPictureController *PiPSub_PiPController;
-// 0.1.15: the 0.1.14 on-device log proved the display-layer constructors
-// build a source and setContentSource: returns, but YouTube crashed
-// right after PiP started. The swapped source was only a local in
-// TrySwap, so hold it in a static for the life of the session: if the
-// PiP controller's setter does not retain it, the post-swap crash is a
-// dangling source. The helper is shared by the post-start swap
-// (TrySwap) and the pre-start swap (newContentSource hook), and logs
-// whether the host layer is the same layer the current source wraps.
-static id PiPSub_SwappedSource;
-static id PiPSub_MakeDisplayLayerContentSource(id curSource) {
-    CALayer *hostLayer = PiPSub_OverlayHostLayer;
-    if (!hostLayer) return nil;
+// 0.1.16 diagnostic: swaps are OFF. 0.1.14/0.1.15 proved a source
+// built around HAM's layer crashes PiP within ~0.25s even when
+// statically retained, so this build keeps MLPIPController's original
+// source untouched and only inspects it: log the identity facts the
+// swap used to need, plus the content-source class's ivars and the
+// original source's object-ivar values, so a future source can be
+// built with whatever private state MLPIPController's source carries.
+static void PiPSub_LogContentSourceDiagnostics(id curSource) {
     @try {
-        // The display-layer constructors need the sample-buffer playback
-        // delegate (PiP controls) from the current content source: reuse
-        // it so the swapped source behaves like the original one.
         id playbackDelegate = nil;
         if (curSource && [curSource respondsToSelector:@selector(sampleBufferPlaybackDelegate)]) {
             playbackDelegate = ((id (*)(id, SEL))objc_msgSend)(curSource, @selector(sampleBufferPlaybackDelegate));
@@ -954,46 +952,31 @@ static id PiPSub_MakeDisplayLayerContentSource(id curSource) {
         if (curSource && [curSource respondsToSelector:@selector(initialRenderSize)]) {
             renderSize = ((CGSize (*)(id, SEL))objc_msgSend)(curSource, @selector(initialRenderSize));
         }
-        PiPSub_Log(@"overlay: make source: cur=%p %@ delegate=%p %@ host=%p %@ sourceLayer=%p %@ same=%d renderSize=%@",
+        PiPSub_Log(@"overlay: diag source: cur=%p %@ delegate=%p %@ host=%p %@ sourceLayer=%p %@ same=%d renderSize=%@",
                     curSource, curSource ? NSStringFromClass([curSource class]) : @"(nil)",
                     playbackDelegate, playbackDelegate ? NSStringFromClass([playbackDelegate class]) : @"(nil)",
-                    hostLayer, NSStringFromClass([hostLayer class]),
+                    PiPSub_OverlayHostLayer, PiPSub_OverlayHostLayer ? NSStringFromClass([PiPSub_OverlayHostLayer class]) : @"(nil)",
                     sourceLayer, sourceLayer ? NSStringFromClass([sourceLayer class]) : @"(nil)",
-                    sourceLayer == (id)hostLayer ? 1 : 0, NSStringFromCGSize(renderSize));
-        // Try the plausible constructors in order; the class has no
-        // factory methods, so one of the inits must be how
-        // MLPIPController builds it.
-        static SEL initSels[3];
-        static dispatch_once_t initSelsOnce;
-        dispatch_once(&initSelsOnce, ^{
-            initSels[0] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:playbackDelegate:");
-            initSels[1] = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:initialRenderSize:playbackDelegate:");
-            initSels[2] = NSSelectorFromString(@"initWithPlayerLayer:");
-        });
-        id src = nil;
-        for (int i = 0; i < 3 && !src; i++) {
-            id candidate = [AVPictureInPictureControllerContentSource alloc];
-            if (![candidate respondsToSelector:initSels[i]]) continue;
-            PiPSub_Log(@"overlay: constructor %s exists", sel_getName(initSels[i]));
-            // Only call the display-layer constructors: passing the
-            // layer to a player-layer constructor would build a broken
-            // source.
-            if (i > 1) continue;
-            PiPSub_Log(@"overlay: trying constructor %s", sel_getName(initSels[i]));
-            if (i == 0) {
-                src = ((id (*)(id, SEL, id, id))objc_msgSend)(candidate, initSels[i], (id)hostLayer, playbackDelegate);
-            } else {
-                src = ((id (*)(id, SEL, id, CGSize, id))objc_msgSend)(candidate, initSels[i], (id)hostLayer, renderSize, playbackDelegate);
+                    sourceLayer == (id)PiPSub_OverlayHostLayer ? 1 : 0, NSStringFromCGSize(renderSize));
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList([AVPictureInPictureControllerContentSource class], &ivarCount);
+        for (unsigned int i = 0; ivars && i < ivarCount; i++) {
+            const char *name = ivar_getName(ivars[i]);
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            PiPSub_Log(@"overlay: source ivar %s %s", name ? name : "?", type ? type : "");
+            // Object ivars only: read the original source's value so a
+            // rebuilt source can carry the same objects. Scalar ivars
+            // are listed above by name/type only.
+            if (curSource && type && type[0] == '@') {
+                id value = object_getIvar(curSource, ivars[i]);
+                NSString *desc = value ? [NSString stringWithFormat:@"%@", value] : @"(nil)";
+                if (desc.length > 120) desc = [desc substringToIndex:120];
+                PiPSub_Log(@"overlay: source ivar value %s = %p %@ %@", name ? name : "?", value, value ? NSStringFromClass([value class]) : @"(nil)", desc);
             }
         }
-        if (src) {
-            PiPSub_SwappedSource = src;
-            PiPSub_Log(@"overlay: display-layer source built %p (retained)", src);
-        }
-        return src;
+        if (ivars) free(ivars);
     } @catch (id ex) {
-        PiPSub_Log(@"overlay: make source exception: %@", ex);
-        return nil;
+        PiPSub_Log(@"overlay: diag source exception: %@", ex);
     }
 }
 static void PiPSub_TrySwapContentSource(void) {
@@ -1021,19 +1004,8 @@ static void PiPSub_TrySwapContentSource(void) {
     if ([pip respondsToSelector:@selector(contentSource)]) {
         curSource = ((id (*)(id, SEL))objc_msgSend)(pip, @selector(contentSource));
     }
-    if (curSource && curSource == PiPSub_SwappedSource) {
-        PiPSub_Log(@"overlay: TrySwap: already using swapped source %p, skipping", curSource);
-        return;
-    }
-    PiPSub_Log(@"overlay: TrySwap: current source=%@ delegate check via make source", curSource ? NSStringFromClass([curSource class]) : @"(nil)");
-    id src = PiPSub_MakeDisplayLayerContentSource(curSource);
-    if (!src) {
-        PiPSub_Log(@"overlay: no usable content-source constructor at runtime");
-        PiPSub_Log(@"overlay: display-layer source creation failed on swap");
-        return;
-    }
-    ((void (*)(id, SEL, id))objc_msgSend)(pip, @selector(setContentSource:), src);
-    PiPSub_Log(@"overlay: content source swapped on PiP controller");
+    PiPSub_LogContentSourceDiagnostics(curSource);
+    PiPSub_Log(@"overlay: swap disabled (0.1.16 diagnostic), keeping original content source");
 }
 static void PiPSub_OverlaySetText(NSString *text) {
     if (!PiPSub_OverlayTextLayer) return;
@@ -1200,18 +1172,9 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
     id result = orig ? orig(self, _cmd) : nil;
     PiPSub_Log(@"overlay: newContentSource from %@ -> %@", NSStringFromClass([self class]), result ? NSStringFromClass([result class]) : @"(nil)");
     if (PiPSub_OverlayHostLayer && result) {
-        // Pre-start swap (0.1.15): build the display-layer source here,
-        // before the PiP controller is created with it, instead of only
-        // swapping after PiP started. The factory tried in 0.1.10-0.1.13
-        // does not exist at runtime; reuse the init constructors via
-        // the shared helper, with the delegate from MLPIPController's
-        // own freshly built source.
-        id src = PiPSub_MakeDisplayLayerContentSource(result);
-        if (src) {
-            PiPSub_Log(@"overlay: newContentSource: returning display-layer source %p", src);
-            return src;
-        }
-        PiPSub_Log(@"overlay: display-layer source creation failed, keeping original");
+        // 0.1.16 diagnostic: swaps are OFF (a built source crashes PiP
+        // in 0.1.14/0.1.15). Keep MLPIPController's original source.
+        PiPSub_Log(@"overlay: newContentSource: swap disabled (0.1.16 diagnostic), keeping original");
     } else {
         PiPSub_Log(@"overlay: no host layer yet, keeping original content source");
     }
