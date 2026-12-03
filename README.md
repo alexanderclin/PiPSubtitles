@@ -22,6 +22,8 @@ Version 0.2.5 uses a compact caption block with regular-weight, left-aligned tex
 
 Version 0.2.6 uses a caption block about half the picture width and shorter rolling phrases. On skip, it primes the decoder at the destination, retains the new keyframe through repeated flush notifications, and follows YouTube if it replaces its renderer. The seek log records whether video arrived at the destination, plus packet and decoder counts.
 
+Version 0.2.7 acknowledges ±10 to AVKit when YouTube's playhead settles, then recovers the video feed separately. If a seek began during playback and YouTube pauses or stops sending video, the tweak requests playback through YouTube's own PiP player. The log records the acknowledgment, playback request, and first video at the new position.
+
 PiP mirrors the selected YouTube stream at its decoded frame dimensions and keeps YouTube's audio. The captioned feed outputs up to 30 frames per second. Some pixel formats are converted to draw captions, so the output can differ from the source's color format.
 
 ## What changed in 0.2.0

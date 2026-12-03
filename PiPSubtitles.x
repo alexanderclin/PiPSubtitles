@@ -11,6 +11,7 @@
 #import <YouTubeHeader/YTFormat3CaptionViewController.h>
 #import <YouTubeHeader/YTIntervalTree.h>
 #import <YouTubeHeader/YTMainAppVideoPlayerOverlayViewController.h>
+#import <YouTubeHeader/YTPlayerPIPController.h>
 #import <YouTubeHeader/YTPlayerViewController.h>
 #import "Header.h"
 #import "PiPCaptionPainter.h"
@@ -264,12 +265,16 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     double _seekOrigin;
     double _seekTarget;
     CFTimeInterval _seekDeadline;
+    CFTimeInterval _seekAcknowledgmentDeadline;
     CFTimeInterval _seekResumeAt;
     NSUInteger _seekPacketsBefore;
     NSUInteger _seekFramesBefore;
     BOOL _resumeAfterSeek;
     BOOL _retriedSeekPlayback;
     BOOL _seeking;
+    BOOL _seekIssued;
+    NSUInteger _seekRevision;
+    __weak YTPlayerPIPController *_youtubePiP;
     double _seekClockTime;
     CFTimeInterval _seekClockAt;
     BOOL _usingSeekClock;
@@ -425,7 +430,28 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     _tappedRenderer = nil;
 }
 
+- (void)updateYouTubePiPOwnership {
+    id playback = PiPSubValue(self.player, @"_playbackController");
+    id controller = PiPSubValue(playback, @"_playerPIPController");
+    if (![controller isKindOfClass:NSClassFromString(@"YTPlayerPIPController")]) controller = nil;
+    YTPlayerPIPController *oldController = _youtubePiP;
+    if (oldController && oldController != controller) {
+        objc_setAssociatedObject(oldController, &PiPForwardedActiveKey, nil, OBJC_ASSOCIATION_RETAIN);
+    }
+    _youtubePiP = controller;
+    if (controller && self.active) {
+        objc_setAssociatedObject(controller, &PiPForwardedActiveKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+}
+
+- (void)clearYouTubePiPOwnership {
+    YTPlayerPIPController *controller = _youtubePiP;
+    if (controller) objc_setAssociatedObject(controller, &PiPForwardedActiveKey, nil, OBJC_ASSOCIATION_RETAIN);
+    _youtubePiP = nil;
+}
+
 - (void)refreshPlaybackSource {
+    if (self.active) [self updateYouTubePiPOwnership];
     id owner = self.youtubeOwner;
     AVPictureInPictureController *stock = self.stockController;
     AVPictureInPictureController *replacement = PiPSubStockForOwner(owner);
@@ -690,20 +716,26 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
     YTPlayerViewController *player = self.player;
     double mediaTime = [self mediaTime];
-    if (_seeking) {
+    if (_seeking && _seekIssued) {
         BOOL reached = isfinite(mediaTime) && mediaTime >= _seekTarget - 0.75 && mediaTime <= _seekTarget + 3 &&
             (fabs(mediaTime - _seekOrigin) > 1 || fabs(_seekTarget - _seekOrigin) <= 2);
+        if (_seekCompletions.count && (reached || now >= _seekAcknowledgmentDeadline)) {
+            NSUInteger revision = _seekRevision;
+            [self updatePlaybackClockAtTime:mediaTime];
+            [self acknowledgeSeek];
+            PiPSubLog([NSString stringWithFormat:@"PiP seek acknowledged (%@, playhead %.2f)",
+                reached ? @"YouTube landed" : @"YouTube seek timed out", mediaTime]);
+            if (self.stopping || revision != _seekRevision) return;
+        }
         double requested = reached ? mediaTime : _seekTarget;
         double decodedTime = NAN;
         CVPixelBufferRef frame = [_feed copyFrameAtTime:requested presentationTime:&decodedTime];
         BOOL hasVideo = frame != NULL;
         if (frame) CVPixelBufferRelease(frame);
         if (_resumeAfterSeek && !_retriedSeekPlayback && now >= _seekResumeAt &&
-            ([self pictureInPictureControllerIsPlaybackPaused:self.controller] ||
-             (!reached && _feed.decodedFrameCount == _seekFramesBefore))) {
+            ([self youtubePlaybackPaused] || _feed.packetCount == _seekPacketsBefore)) {
             _retriedSeekPlayback = YES;
-            [self pictureInPictureController:self.controller setPlaying:YES];
-            PiPSubLog(@"Asked YouTube to resume playback after the PiP seek");
+            [self resumeYouTubeAfterSeek];
         }
         if (!hasVideo && now < _seekDeadline) return;
         PiPSubLog([NSString stringWithFormat:@"PiP seek %@ (target %.2f, playhead %.2f, decoded %.2f, packets %lu, frames %lu, decoder status %d)",
@@ -785,6 +817,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     [self.timer invalidate];
     self.timer = nil;
     self.controller.delegate = nil;
+    [self clearYouTubePiPOwnership];
     if (self.stockController) objc_setAssociatedObject(self.stockController, &PiPForwardedActiveKey, nil, OBJC_ASSOCIATION_RETAIN);
     [self detachVideoFeed];
     [_feed reset];
@@ -843,6 +876,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     if ([self.stockDelegate respondsToSelector:_cmd]) {
         [self.stockDelegate pictureInPictureControllerDidStartPictureInPicture:self.stockController];
     }
+    [self updateYouTubePiPOwnership];
     for (PiPSubStartCompletion completion in completions) completion(nil);
     PiPSubLog(@"Captioned PiP started");
 }
@@ -868,6 +902,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)controller {
     BOOL wasActive = self.active;
     self.active = NO;
+    [self clearYouTubePiPOwnership];
     if (self.stockController) objc_setAssociatedObject(self.stockController, &PiPForwardedActiveKey, nil, OBJC_ASSOCIATION_RETAIN);
     if (wasActive && [self.stockDelegate respondsToSelector:_cmd]) {
         [self.stockDelegate pictureInPictureControllerDidStopPictureInPicture:self.stockController];
@@ -887,7 +922,10 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)controller setPlaying:(BOOL)playing {
-    if (_seeking) _resumeAfterSeek = playing;
+    if (_seeking) {
+        _resumeAfterSeek = playing;
+        PiPSubLog(playing ? @"PiP play requested during seek" : @"PiP pause requested during seek");
+    }
     id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
     if ([delegate respondsToSelector:_cmd]) {
         [delegate pictureInPictureController:self.stockController setPlaying:playing];
@@ -896,8 +934,13 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)controller {
+    if (_seeking) return !_resumeAfterSeek;
+    return [self youtubePlaybackPaused];
+}
+
+- (BOOL)youtubePlaybackPaused {
     id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
-    if ([delegate respondsToSelector:_cmd]) {
+    if ([delegate respondsToSelector:@selector(pictureInPictureControllerIsPlaybackPaused:)]) {
         return [delegate pictureInPictureControllerIsPlaybackPaused:self.stockController];
     }
     CMTimebaseRef source = self.sourceLayer.controlTimebase;
@@ -931,14 +974,56 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
 }
 
-- (void)finishSeek {
-    if (!_seeking) return;
-    _seeking = NO;
-    [_feed finishSeek];
+- (void)acknowledgeSeek {
     NSArray<PiPSubStopCompletion> *completions = [_seekCompletions copy];
     [_seekCompletions removeAllObjects];
     [self.controller invalidatePlaybackState];
     for (PiPSubStopCompletion completion in completions) completion();
+}
+
+- (void)finishSeek {
+    if (!_seeking) return;
+    _seeking = NO;
+    _seekIssued = NO;
+    [_feed finishSeek];
+    [self acknowledgeSeek];
+}
+
+- (void)resumeYouTubeAfterSeek {
+    [self updateYouTubePiPOwnership];
+    YTPlayerPIPController *controller = _youtubePiP;
+    if ([controller respondsToSelector:@selector(play)]) {
+        [controller play];
+        PiPSubLog(@"Resumed through YouTube's PiP player");
+        return;
+    }
+    MLPIPController *owner = self.youtubeOwner;
+    if ([owner respondsToSelector:@selector(pictureInPictureControllerStartPlayback)]) {
+        [owner pictureInPictureControllerStartPlayback];
+        PiPSubLog(@"Resumed through YouTube's media controller");
+        return;
+    }
+    [self pictureInPictureController:self.controller setPlaying:YES];
+    PiPSubLog(@"Resumed through YouTube's sample-buffer playback delegate");
+}
+
+- (void)issueSeek {
+    CFTimeInterval now = CACurrentMediaTime();
+    double origin = [self mediaTime];
+    if (!isfinite(origin)) origin = _seekOrigin;
+    _seekOrigin = origin;
+    _usingSeekClock = NO;
+    _seekIssued = YES;
+    _seekDeadline = now + 3.5;
+    _seekAcknowledgmentDeadline = now + 1.0;
+    _seekResumeAt = now + 0.35;
+    _seekPacketsBefore = _feed.packetCount;
+    _seekFramesBefore = _feed.decodedFrameCount;
+    _retriedSeekPlayback = NO;
+    [_feed beginSeekFrom:origin to:_seekTarget];
+    PiPSubLog([NSString stringWithFormat:@"PiP seek %.2f to %.2f (was %@)",
+        origin, _seekTarget, _resumeAfterSeek ? @"playing" : @"paused"]);
+    [self.player seekToTime:_seekTarget];
 }
 
 - (void)seekBy:(double)seconds completion:(PiPSubStopCompletion)completion {
@@ -964,29 +1049,21 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }
     if (!_seekCompletions) _seekCompletions = [NSMutableArray array];
     [_seekCompletions addObject:completion];
-    if (!_seeking) _resumeAfterSeek = ![self pictureInPictureControllerIsPlaybackPaused:self.controller];
-    _seekOrigin = [self mediaTime];
-    if (!isfinite(_seekOrigin)) _seekOrigin = position;
-    _usingSeekClock = NO;
-    _seekTarget = target;
-    CFTimeInterval now = CACurrentMediaTime();
-    _seekDeadline = now + 3.5;
-    _seekResumeAt = now + 0.65;
-    _seekPacketsBefore = _feed.packetCount;
-    _seekFramesBefore = _feed.decodedFrameCount;
-    _retriedSeekPlayback = NO;
-    _seeking = YES;
-    [_feed beginSeekFrom:_seekOrigin to:target];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if (@available(iOS 17.0, *)) {
-        [self.videoView.displayLayer.sampleBufferRenderer flushWithRemovalOfDisplayedImage:NO completionHandler:nil];
-    } else {
-        [self.videoView.displayLayer flush];
+    if (!_seeking) {
+        _resumeAfterSeek = ![self youtubePlaybackPaused];
+        _seekOrigin = position;
     }
-#pragma clang diagnostic pop
-    PiPSubLog([NSString stringWithFormat:@"PiP seek %.2f to %.2f", position, target]);
-    [player seekToTime:target];
+    _seekTarget = target;
+    _seeking = YES;
+    _seekIssued = NO;
+    NSUInteger revision = ++_seekRevision;
+    __weak PiPSubSession *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        PiPSubSession *session = weakSelf;
+        if (session && session->_seeking && session->_seekRevision == revision && !session.stopping) {
+            [session issueSeek];
+        }
+    });
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)controller skipByInterval:(CMTime)interval
@@ -1235,6 +1312,13 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
 }
 %end
 
+%hook YTPlayerPIPController
+- (BOOL)isPictureInPictureActive {
+    if (objc_getAssociatedObject(self, &PiPForwardedActiveKey)) return YES;
+    return %orig;
+}
+%end
+
 %hook AVPictureInPictureController
 - (void)setContentSource:(AVPictureInPictureControllerContentSource *)source {
     %orig;
@@ -1298,7 +1382,7 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.6, narrow captions and seek recovery)");
+    PiPSubLog(@"=== launch === loaded (0.2.7, PiP seek playback recovery)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
