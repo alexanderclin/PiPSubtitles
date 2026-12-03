@@ -1125,7 +1125,11 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
     static BOOL loggedNoSelector = NO;
     static int drawAttempts = 0;
     static int transferAttempts = 0;
-    static VTPixelTransferSessionRef transferSession = NULL;
+    // VTPixelTransferSession is iOS 16+ while the target is iOS 15:
+    // keep the session as an opaque pointer so the declaration itself
+    // doesn't trip -Wunguarded-availability-new; every use lives
+    // inside an @available(iOS 16.0, *) guard below.
+    static void *transferSessionOpaque = NULL;
     static BOOL transferSessionFailed = NO;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (now - lastProbe < 1.0) return;
@@ -1238,13 +1242,16 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
         if (transferAttempts < 3 && !transferSessionFailed) {
             NSArray<NSDictionary *> *snap2 = nil;
             @synchronized (PiPSub_Lock) { snap2 = PiPSub_Snapshot; }
-            if (snap2.count > 0) {
+            if (snap2.count > 0 && @available(iOS 16.0, *)) {
                 transferAttempts++;
+                VTPixelTransferSessionRef transferSession = (VTPixelTransferSessionRef)transferSessionOpaque;
                 if (!transferSession) {
                     OSStatus createStatus = VTPixelTransferSessionCreate(kCFAllocatorDefault, &transferSession);
                     if (createStatus != noErr || !transferSession) {
                         transferSessionFailed = YES;
                         PiPSub_Log(@"pixel probe: transfer session create failed status=%d", (int)createStatus);
+                    } else {
+                        transferSessionOpaque = transferSession;
                     }
                 }
                 if (transferSession) {
