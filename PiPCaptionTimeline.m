@@ -1,6 +1,8 @@
 #import "PiPCaptionTimeline.h"
 #include <math.h>
 
+static const NSUInteger MaximumRollingTextLength = 54;
+
 @implementation PiPCaptionCue
 - (instancetype)initWithStart:(double)start end:(double)end text:(NSString *)text {
     NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -55,7 +57,7 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
         NSString *line = displayText.lastObject;
         BOOL continuesLine = IsShortFragment(previous) && IsShortFragment(cue) &&
             cue.start - previous.start <= 0.85 && cue.start - previousEnd <= 0.22 &&
-            cue.start - lineStart < 4 && line.length + cue.text.length < 76;
+            cue.start - lineStart < 3 && line.length + cue.text.length < MaximumRollingTextLength;
         if (continuesLine) {
             // YouTube word intervals often overlap. At the next word, replace the preceding
             // version of the line while keeping context for as long as its cues are visible.
@@ -106,7 +108,7 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
         if ([lines containsObject:line]) continue;
         BOOL isFragment = IsShortFragment(_cues[index]);
         if (isFragment && nextIsFragment) {
-            if (line.length + lines[0].length > 76) break;
+            if (line.length + lines[0].length >= MaximumRollingTextLength) break;
             lines[0] = JoinFragments(line, lines[0]);
         } else {
             if (lines.count == 2) break;

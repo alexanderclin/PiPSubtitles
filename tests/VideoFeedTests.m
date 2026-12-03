@@ -71,6 +71,21 @@ static int WaitForPixel(PiPVideoFeed *feed, double seconds) {
     return -1;
 }
 
+static void SendShiftedPackets(PiPVideoFeed *feed, NSArray *packets, CMTime offset) {
+    for (id item in packets) {
+        CMSampleBufferRef packet = (__bridge CMSampleBufferRef)item;
+        CMSampleTimingInfo timing;
+        Require(CMSampleBufferGetSampleTimingInfo(packet, 0, &timing) == noErr, @"Cannot read source timing");
+        timing.presentationTimeStamp = CMTimeAdd(timing.presentationTimeStamp, offset);
+        if (CMTIME_IS_NUMERIC(timing.decodeTimeStamp)) timing.decodeTimeStamp = CMTimeAdd(timing.decodeTimeStamp, offset);
+        CMSampleBufferRef shifted = NULL;
+        Require(CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, packet, 1, &timing, &shifted) == noErr,
+            @"Cannot create packets for the seek target");
+        [feed receiveSampleBuffer:shifted];
+        CFRelease(shifted);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         NSArray *packets = MakePackets();
@@ -87,6 +102,21 @@ int main(void) {
         Require([feed copyFrameAtTime:0 presentationTime:NULL] == NULL, @"Reset should discard old frames");
         for (id packet in packets) [feed receiveSampleBuffer:(__bridge CMSampleBufferRef)packet];
         Require(WaitForPixel(feed, 0) == first, @"The feed should decode again after a reset");
+
+        [feed beginSeekFrom:0.3 to:10.3];
+        for (id packet in packets) [feed receiveSampleBuffer:(__bridge CMSampleBufferRef)packet];
+        SendShiftedPackets(feed, packets, CMTimeMake(10, 1));
+        [feed sourceFlushed];
+        Require(WaitForPixel(feed, 10.3) == last, @"Forward seek must keep the new keyframe through repeated flushes");
+        [feed finishSeek];
+
+        [feed beginSeekFrom:10.3 to:0.3];
+        SendShiftedPackets(feed, packets, CMTimeMake(10, 1));
+        [feed sourceChanged];
+        for (id packet in packets) [feed receiveSampleBuffer:(__bridge CMSampleBufferRef)packet];
+        [feed sourceFlushed];
+        Require(WaitForPixel(feed, 0.3) == last, @"Backward seek must decode at the new position after renderer replacement");
+        [feed finishSeek];
     }
     return 0;
 }

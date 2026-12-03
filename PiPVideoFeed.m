@@ -59,6 +59,10 @@ static CMItemCount FirstSyncSample(CMSampleBufferRef sample) {
     NSUInteger _decodedFrameCount;
     OSStatus _lastDecodeError;
     double _requestedTime;
+    double _seekOrigin;
+    double _seekTarget;
+    BOOL _seeking;
+    BOOL _acceptedSeekPacket;
     BOOL _drainScheduled;
     dispatch_queue_t _queue;
 
@@ -108,14 +112,46 @@ static CMItemCount FirstSyncSample(CMSampleBufferRef sample) {
     @synchronized (self) { return _lastDecodeError; }
 }
 
+- (void)clearBufferedVideo {
+    ++_generation;
+    [_packets removeAllObjects];
+    [_frames removeAllObjects];
+    _lastPacket = nil;
+    _pendingBytes = 0;
+    _lastDecodeError = noErr;
+    _acceptedSeekPacket = NO;
+}
+
+- (void)sourceFlushed {
+    @synchronized (self) {
+        // The native layer and its renderer can both flush during the same seek.
+        // Keep packets for the new position once they have begun arriving.
+        if (!_seeking || !_acceptedSeekPacket) [self clearBufferedVideo];
+    }
+}
+
+- (void)sourceChanged {
+    @synchronized (self) { [self clearBufferedVideo]; }
+}
+
+- (void)beginSeekFrom:(double)origin to:(double)target {
+    @synchronized (self) {
+        [self clearBufferedVideo];
+        _seeking = YES;
+        _seekOrigin = origin;
+        _seekTarget = target;
+        _requestedTime = target;
+    }
+}
+
+- (void)finishSeek {
+    @synchronized (self) { _seeking = NO; }
+}
+
 - (void)reset {
     @synchronized (self) {
-        ++_generation;
-        [_packets removeAllObjects];
-        [_frames removeAllObjects];
-        _lastPacket = nil;
-        _pendingBytes = 0;
-        _lastDecodeError = noErr;
+        _seeking = NO;
+        [self clearBufferedVideo];
     }
 }
 
@@ -130,6 +166,16 @@ static CMItemCount FirstSyncSample(CMSampleBufferRef sample) {
         if (_lastPacket == packet) return; // The layer and renderer may both see this packet.
         _lastPacket = packet;
         ++_packetCount;
+        if (_seeking) {
+            double pts = CMTimeGetSeconds(CMSampleBufferGetOutputPresentationTimeStamp(sample));
+            double jump = _seekTarget - _seekOrigin;
+            // A seek can begin decoding at a keyframe several seconds before the target.
+            // Reject packets near the old playback position that are still in flight.
+            if (isfinite(pts) &&
+                ((jump >= 5 && pts < MAX(_seekTarget - 8, _seekOrigin + 2)) ||
+                 (jump <= -5 && pts > MIN(_seekTarget + 3, _seekOrigin - 2)))) return;
+            _acceptedSeekPacket = YES;
+        }
         BOOL skipped = NO;
         while (_packets.count >= MaximumPackets || _pendingBytes + bytes > MaximumPacketBytes) {
             _pendingBytes -= PacketSize((__bridge CMSampleBufferRef)_packets.firstObject);

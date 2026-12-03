@@ -69,7 +69,7 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
     CGFloat fontSize = MAX(9, MIN(_height * 0.046, _width * 0.11));
     CGFloat padX = ceil(fontSize * 0.42);
     CGFloat padY = ceil(fontSize * 0.19);
-    CGFloat maxTextWidth = _width * 0.78 - padX * 2;
+    CGFloat maxTextWidth = _width * 0.54 - padX * 2;
     NSMutableData *pixels = [NSMutableData dataWithLength:_width * _stripHeight * 4];
     CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
     CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, _width, _stripHeight, 8, _width * 4,

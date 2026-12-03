@@ -10,6 +10,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSUInteger decodedFrameCount;
 @property (nonatomic, readonly) OSStatus lastDecodeError;
 - (void)receiveSampleBuffer:(CMSampleBufferRef)sample;
+- (void)sourceFlushed;
+- (void)sourceChanged;
+- (void)beginSeekFrom:(double)origin to:(double)target;
+- (void)finishSeek;
 - (void)reset;
 - (nullable CVPixelBufferRef)copyFrameAtTime:(double)seconds
                            presentationTime:(nullable double *)presentationTime CF_RETURNS_RETAINED;

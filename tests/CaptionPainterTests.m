@@ -59,6 +59,23 @@ int main(void) {
         CVPixelBufferUnlockBaseAddress(painted, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(painted);
 
+        CVPixelBufferRef narrow = [painter copyFrame:source caption:
+            @"Ground and with 32 HP left takes a few health packs while heading back to spawn"];
+        Require(narrow != NULL, @"The painter returned no wrapped frame");
+        Require(CVPixelBufferLockBaseAddress(narrow, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
+            @"Cannot inspect the wrapped frame");
+        const uint8_t *wrapped = CVPixelBufferGetBaseAddress(narrow);
+        size_t wrappedStride = CVPixelBufferGetBytesPerRow(narrow);
+        size_t leftLimit = (size_t)(width * 0.22), rightLimit = (size_t)(width * 0.78);
+        for (size_t y = (size_t)(height * 0.75); y < height; y++) {
+            for (size_t x = 0; x < width; x++) {
+                if (x >= leftLimit && x <= rightLimit) continue;
+                Require(wrapped[y * wrappedStride + x * 4] == 128, @"Wrapped captions must stay near half the video width");
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(narrow, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(narrow);
+
         CVPixelBufferRef unpainted = [painter copyFrame:source caption:nil];
         Require(unpainted == source, @"Caption gaps should reuse the original video frame");
         CVPixelBufferRelease(unpainted);
