@@ -56,6 +56,32 @@ int main(void) {
         Require(top > height * 3 / 4 && bottom < height - 10, @"The block should sit near the bottom of the picture");
         Require(firstLineX < width && secondLineX < width && abs((int)firstLineX - (int)secondLineX) < 7,
             @"The text lines should share a left edge");
+
+        // Native PiP displays only this transparent strip over the original video.
+        CGRect rect;
+        CGImageRef strip = [painter copyCaptionStrip:@"longer words\nhi" videoWidth:width height:height pixelRect:&rect];
+        Require(strip && CGImageGetWidth(strip) == width && rect.size.height == CGImageGetHeight(strip),
+            @"The native caption image must match its destination");
+        CFDataRef stripData = CGDataProviderCopyData(CGImageGetDataProvider(strip));
+        const uint8_t *rgba = CFDataGetBytePtr(stripData);
+        size_t stripStride = CGImageGetBytesPerRow(strip);
+        for (size_t y = 0; y < rect.size.height; y++) {
+            for (size_t x = 0; x < width; x++) {
+                const uint8_t *pixel = rgba + y * stripStride + 4 * x;
+                int overGray = pixel[0] + (128 * (255 - pixel[3]) + 127) / 255;
+                size_t videoY = (size_t)rect.origin.y + y;
+                Require(abs(overGray - output[videoY * stride + x * 4]) <= 1,
+                    @"The native overlay should reproduce the caption at the same position on the video");
+            }
+        }
+        CFRelease(stripData);
+        CGImageRelease(strip);
+        CGImageRef resized = [painter copyCaptionStrip:@"longer words\nhi" videoWidth:width / 2 height:height / 2 pixelRect:&rect];
+        Require(resized && CGImageGetWidth(resized) == width / 2 && CGRectGetMaxY(rect) <= height / 2,
+            @"Resizing PiP while a cue is visible must resize its overlay");
+        CGImageRelease(resized);
+        Require(![painter copyCaptionStrip:nil videoWidth:width height:height pixelRect:&rect] && CGRectIsEmpty(rect),
+            @"Seeking into a caption gap must clear the overlay");
         CVPixelBufferUnlockBaseAddress(painted, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(painted);
 

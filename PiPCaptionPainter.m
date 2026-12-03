@@ -25,6 +25,8 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
     OSType _format;
     NSString *_overlayText;
     NSData *_overlay;
+    size_t _overlayWidth;
+    size_t _overlayHeight;
     size_t _stripHeight;
     size_t _stripTop;
 }
@@ -52,27 +54,29 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
                                    &_pool) == kCVReturnSuccess;
 }
 
-- (void)prepareOverlayForCaption:(NSString *)caption {
+- (void)prepareOverlayForCaption:(NSString *)caption width:(size_t)width height:(size_t)height {
     if (!caption.length) {
         _overlay = nil;
         _overlayText = nil;
         return;
     }
-    if (_overlay && [_overlayText isEqualToString:caption]) return;
+    if (_overlay && _overlayWidth == width && _overlayHeight == height && [_overlayText isEqualToString:caption]) return;
     _overlay = nil;
     _overlayText = [caption copy];
-    size_t bottomMargin = (size_t)(_height * 0.065) & ~(size_t)1;
-    _stripHeight = MIN(_height - bottomMargin, (size_t)ceil(_height * 0.18)) & ~(size_t)1;
-    _stripTop = (_height - bottomMargin - _stripHeight) & ~(size_t)1;
-    if (_width < 32 || _stripHeight < 8) return;
+    _overlayWidth = width;
+    _overlayHeight = height;
+    size_t bottomMargin = (size_t)(height * 0.065) & ~(size_t)1;
+    _stripHeight = MIN(height - bottomMargin, (size_t)ceil(height * 0.18)) & ~(size_t)1;
+    _stripTop = (height - bottomMargin - _stripHeight) & ~(size_t)1;
+    if (width < 32 || _stripHeight < 8) return;
 
-    CGFloat fontSize = MAX(9, MIN(_height * 0.046, _width * 0.11));
+    CGFloat fontSize = MAX(9, MIN(height * 0.046, width * 0.11));
     CGFloat padX = ceil(fontSize * 0.42);
     CGFloat padY = ceil(fontSize * 0.19);
-    CGFloat maxTextWidth = _width * 0.54 - padX * 2;
-    NSMutableData *pixels = [NSMutableData dataWithLength:_width * _stripHeight * 4];
+    CGFloat maxTextWidth = width * 0.54 - padX * 2;
+    NSMutableData *pixels = [NSMutableData dataWithLength:width * _stripHeight * 4];
     CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
-    CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, _width, _stripHeight, 8, _width * 4,
+    CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, width, _stripHeight, 8, width * 4,
                                                  colors, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorRef white = CGColorCreate(colors, (CGFloat[]){ 1, 1, 1, 1 });
     CGColorSpaceRelease(colors);
@@ -121,7 +125,7 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
         index += count;
     }
     if (lineCount && textWidth > 0) {
-        CGFloat textX = floor((_width - textWidth) / 2);
+        CGFloat textX = floor((width - textWidth) / 2);
         CGRect box = CGRectMake(textX - padX, 0, textWidth + padX * 2, lineHeight * lineCount + padY * 2);
         CGFloat radius = MAX(2, fontSize * 0.10);
         CGPathRef background = CGPathCreateWithRoundedRect(box, radius, radius, NULL);
@@ -143,6 +147,21 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
     CFRelease(font);
     CGColorRelease(white);
     CGContextRelease(context);
+}
+
+- (CGImageRef)copyCaptionStrip:(NSString *)caption videoWidth:(size_t)width height:(size_t)height
+                     pixelRect:(CGRect *)rect {
+    *rect = CGRectZero;
+    [self prepareOverlayForCaption:caption width:width height:height];
+    if (!_overlay) return NULL;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)_overlay);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGImageRef strip = CGImageCreate(width, _stripHeight, 8, 32, width * 4, space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast, provider, NULL, true, kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(space);
+    if (strip) *rect = CGRectMake(0, _stripTop, width, _stripHeight);
+    return strip;
 }
 
 - (void)paintBGRA:(CVPixelBufferRef)frame overlay:(const uint8_t *)overlay {
@@ -225,7 +244,7 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
         }
     }
 
-    [self prepareOverlayForCaption:caption];
+    [self prepareOverlayForCaption:caption width:_width height:_height];
     if (CVPixelBufferLockBaseAddress(output, 0) != kCVReturnSuccess) {
         CVPixelBufferRelease(output);
         return NULL;

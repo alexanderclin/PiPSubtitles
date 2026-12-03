@@ -8,11 +8,11 @@ PiPSubtitles is a standalone dylib for YouTube with YouPiP, including apps run t
 2. In LiveContainer, import the matching `PiPSubtitles.dylib` into YouTube's app-specific tweak folder. Replace any earlier copy of PiPSubtitles in that folder and use a single copy of YouPiP.
 3. Open a captioned video, turn on **CC**, and wait for a caption to appear. Tap YouPiP's in-player button. To test swiping Home with the button enabled, also turn on **Unrestricted PiP Activation** in YouPiP.
 
-This implementation uses AVKit's standard media PiP, with system playback, close, and return controls. Captions are drawn near the bottom of the video in up to two lines. Legacy PiP and videos with CC off use YouPiP's ordinary window. iOS 15 supports standard 8-bit pixel formats. Other decoded pixel formats require iOS 16 or later for conversion.
+Version 0.2.8 uses YouTube's original PiP controller on systems exposing the native PiP presentation view. It draws a transparent strip of up to two caption lines in the floating window. YouTube and AVKit handle video, audio, play, pause, and ±10 directly. The overlay reads YouTube's playhead and leaves the selected stream, resolution, and frame rate under YouTube's control. The log records the first caption and the observed playhead before and after a jump.
 
 ## Automatic PiP and playback controls
 
-While YouTube is playing with CC enabled, the tweak prepares the media PiP layer for the Home gesture. It takes over automatic PiP only after the first video frame is ready and AVKit reports the window can start. It restores YouTube's automatic PiP settings when that session ends. The manual button uses the same session. Playback commands from AVKit are forwarded to the original YouTube player.
+The button and Home gesture use YouPiP's normal activation settings on the native path. Legacy PiP and videos with CC off use the ordinary YouPiP window. On systems without the native presentation interface, the tweak uses the separate captioned player introduced in earlier builds. That player prepares its own media PiP layer and forwards playback commands.
 
 Version 0.2.3 waits for the first captioned video surface to display, gives AVKit the frame's presentation size, and makes the surface visible for the transition into the floating window. The startup log records the request state and AVKit's result when available.
 
@@ -24,7 +24,7 @@ Version 0.2.6 uses a caption block about half the picture width and shorter roll
 
 Version 0.2.7 acknowledges ±10 to AVKit when YouTube's playhead settles, then recovers the video feed separately. If a seek began during playback and YouTube pauses or stops sending video, the tweak requests playback through YouTube's own PiP player. The log records the acknowledgment, playback request, and first video at the new position.
 
-PiP mirrors the selected YouTube stream at its decoded frame dimensions and keeps YouTube's audio. The captioned feed outputs up to 30 frames per second. Some pixel formats are converted to draw captions, so the output can differ from the source's color format.
+The separate player mirrors the selected stream at its decoded frame dimensions and outputs up to 30 frames per second. It supports standard 8-bit pixel formats on iOS 15 and can convert other decoded formats on iOS 16 and later.
 
 ## What changed in 0.2.0
 
@@ -40,4 +40,4 @@ The GitHub Actions workflow builds the jailed dylib using Theos and runs the cap
 
 Device verification requires LiveContainer and the target version of YouTube. Try the YouPiP button and a swipe Home. Tap the floating window and check that the media controls appear and play, pause, and skip work where available. Check that video and audio continue, captions clear during gaps, and the close and return buttons work. Repeat with CC disabled and verify that the ordinary YouPiP window opens.
 
-Open `Documents/PiPSubtitles-log.txt` in YouTube's LiveContainer data folder. Before a Home gesture, look for `Captioned PiP armed for the Home gesture`. A captioned start records `Captioned PiP started` and the first cue records `First caption drawn into the video`. The log also reports when the standard YouTube window starts or the captioned window falls back.
+Open `Documents/PiPSubtitles-log.txt` in YouTube's LiveContainer data folder. The native path records `Attached captions to native PiP surface` followed by `First caption drawn in native PiP window`. A 10-second skip during playback normally produces a `Native PiP playhead jumped` line followed by `Native PiP playhead after jump`. The separate player records `Captioned PiP started`.

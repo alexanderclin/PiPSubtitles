@@ -25,10 +25,16 @@
 
 @interface AVPictureInPictureController (PiPSubtitles)
 @property (nonatomic) BOOL canStartAutomaticallyWhenEnteringBackground;
+- (UIViewController *)pictureInPictureViewController;
 - (void)startPictureInPictureWithCompletionHandler:(void (^)(NSError *))completion;
 - (void)stopPictureInPictureWithCompletionHandler:(void (^)(void))completion;
 - (void)sampleBufferDisplayLayerRenderSizeDidChangeToSize:(CGSize)size;
 - (void)sampleBufferDisplayLayerDidAppear;
+@end
+
+@interface AVPictureInPictureSampleBufferDisplayLayerView : UIView
+- (AVSampleBufferDisplayLayer *)sourceLayer;
+- (BOOL)isPIPModeEnabled;
 @end
 
 @interface AVPictureInPictureControllerContentSource (PiPSubtitles)
@@ -79,6 +85,7 @@ static YTPlayerViewController *PiPSubPlayerForResponder(UIResponder *responder) 
 static NSMapTable<UIWindow *, YTPlayerViewController *> *PiPSubPlayersByWindow;
 static NSMapTable<YTPlayerViewController *, YTFormat3CaptionViewController *> *PiPSubCaptionControllers;
 static NSMapTable<AVSampleBufferDisplayLayer *, HAMSBDLSampleBufferRenderingView *> *PiPSubRenderingViews;
+static NSMapTable<AVSampleBufferDisplayLayer *, UIView *> *PiPSubHostedVideoViews;
 static NSMapTable<AVPictureInPictureController *, id> *PiPSubControllerOwners;
 static __weak YTPlayerViewController *PiPSubLastVisiblePlayer;
 static __weak YTFormat3CaptionViewController *PiPSubLastVisibleCaptionController;
@@ -220,6 +227,10 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 @property (nonatomic, assign) BOOL stopping;
 @property (nonatomic, assign) BOOL automatic;
 @property (nonatomic, assign) BOOL automaticArmed;
+- (void)refreshCaptions;
+- (BOOL)hasCaptionTrack;
+- (double)mediaTime;
+- (NSString *)captionAtMediaTime:(double)mediaTime;
 - (NSString *)prepare;
 - (void)tick;
 - (void)stop;
@@ -238,6 +249,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     MLFormat3Captions *_captionTrack;
     YTIntervalTree *_captionTree;
     NSUInteger _captionCount;
+    NSString *_captionVideoID;
     PiPCaptionTimeline *_timeline;
     NSTimeInterval _nextCaptionRefresh;
     NSTimeInterval _deadline;
@@ -294,14 +306,17 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     if ([currentVC isKindOfClass:NSClassFromString(@"YTFormat3CaptionViewController")]) vc = currentVC;
     if (!vc) vc = self.captionController;
     MLFormat3Captions *track = PiPSubValue(vc, @"_currentCaptions");
-    // During a video call, YouTube may hide its inline overlay. The user-selected
-    // track captured before starting can still be displayed while the view is hidden.
+    NSString *videoID = [self.player respondsToSelector:@selector(currentVideoID)] ? self.player.currentVideoID : nil;
+    // The inline view can release its track when the video moves to the PiP window.
+    if (!track && self.requestedStart && UIApplication.sharedApplication.applicationState != UIApplicationStateActive &&
+        _captionTrack && videoID && [videoID isEqualToString:_captionVideoID]) return;
     if (!self.requestedStart && [PiPSubValue(vc, @"_captionsHidden") boolValue]) track = nil;
     YTIntervalTree *tree = [track respondsToSelector:@selector(captions)] ? track.captions : nil;
     if (![tree respondsToSelector:@selector(enumerateAllIntervalsWithBlock:)] ||
         ![tree respondsToSelector:@selector(count)]) tree = nil;
     NSUInteger count = tree.count;
     if (track == _captionTrack && tree == _captionTree && count == _captionCount) return;
+    _captionVideoID = [videoID copy];
     _captionTrack = track;
     _captionTree = tree;
     _captionCount = count;
@@ -324,6 +339,10 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }];
     _timeline = [[PiPCaptionTimeline alloc] initWithCues:cues];
     PiPSubLog([NSString stringWithFormat:@"Caption track updated (%lu cues)", (unsigned long)cues.count]);
+}
+
+- (BOOL)hasCaptionTrack {
+    return _timeline.hasCues;
 }
 
 - (CVPixelBufferRef)copyVideoFrame CF_RETURNS_RETAINED {
@@ -714,7 +733,6 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         [self refreshPlaybackSource];
         _nextSourceRefresh = now + 0.25;
     }
-    YTPlayerViewController *player = self.player;
     double mediaTime = [self mediaTime];
     if (_seeking && _seekIssued) {
         BOOL reached = isfinite(mediaTime) && mediaTime >= _seekTarget - 0.75 && mediaTime <= _seekTarget + 3 &&
@@ -758,10 +776,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         [self refreshCaptions];
         _nextCaptionRefresh = now + 0.25;
     }
-    NSString *text = nil;
-    if (!player.isPlayingAd) {
-        text = isfinite(mediaTime) ? [_timeline textForVideoFrameAtTime:mediaTime] : [self visibleCaptionText];
-    }
+    NSString *text = [self captionAtMediaTime:mediaTime];
     [self updatePlaybackClockAtTime:mediaTime];
     if (self.automatic && !self.requestedStart && !self.active) {
         AVPictureInPictureController *stock = self.stockController;
@@ -825,6 +840,11 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     [self.videoView removeFromSuperview];
     if (PiPSubCurrentSession == self) PiPSubCurrentSession = nil;
     for (PiPSubStopCompletion completion in completions) completion();
+}
+
+- (NSString *)captionAtMediaTime:(double)mediaTime {
+    if (self.player.isPlayingAd) return nil;
+    return isfinite(mediaTime) ? [_timeline textForVideoFrameAtTime:mediaTime] : [self visibleCaptionText];
 }
 
 - (void)beginFallback:(NSString *)reason {
@@ -1094,7 +1114,132 @@ static BOOL PiPSubIsYouTubeOwner(id owner) {
            [owner isKindOfClass:NSClassFromString(@"MLPIPController")];
 }
 
-static PiPSubSession *PiPSubMakeSession(AVPictureInPictureController *stock) {
+// This session observes the original PiP controller. It never registers as a playback
+// delegate or takes over its source layer, timebase, transport commands, or completions.
+@interface PiPNativeCaptionSession : PiPSubSession
+- (void)observe;
+@end
+
+static PiPNativeCaptionSession *PiPSubNativeSession;
+
+@implementation PiPNativeCaptionSession {
+    UIImageView *_strip;
+    PiPCaptionPainter *_stripPainter;
+    NSString *_displayedCaption;
+    CGRect _hostBounds;
+    CGFloat _hostScale;
+    CFTimeInterval _startDeadline;
+    CFTimeInterval _nextTrackCheck;
+    CFTimeInterval _lastTick;
+    double _lastPosition;
+    CFTimeInterval _jumpAt;
+    double _jumpPosition;
+    BOOL _loggedMissingHost;
+    BOOL _loggedFirstCue;
+}
+
+- (void)observe {
+    _strip = [UIImageView new];
+    _strip.userInteractionEnabled = NO;
+    _strip.isAccessibilityElement = NO;
+    _strip.opaque = NO;
+    _stripPainter = [PiPCaptionPainter new];
+    _startDeadline = CACurrentMediaTime() + 6;
+    __weak PiPNativeCaptionSession *weakSelf = self;
+    self.timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+        [weakSelf tick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+    [self tick];
+}
+
+- (void)finish {
+    [self.timer invalidate];
+    self.timer = nil;
+    [_strip removeFromSuperview];
+    if (PiPSubNativeSession == self) PiPSubNativeSession = nil;
+}
+
+- (UIView *)presentationHost {
+    AVPictureInPictureController *stock = self.stockController;
+    AVSampleBufferDisplayLayer *layer = stock.contentSource.sampleBufferDisplayLayer;
+    if (layer) self.sourceLayer = layer;
+    UIView *video = layer ? [PiPSubHostedVideoViews objectForKey:layer] : nil;
+    if (video.window && !CGRectIsEmpty(video.bounds)) return video;
+    if ([stock respondsToSelector:@selector(pictureInPictureViewController)]) {
+        UIViewController *vc = [stock pictureInPictureViewController];
+        if ([vc isKindOfClass:UIViewController.class] && vc.viewIfLoaded.window) return vc.viewIfLoaded;
+    }
+    return nil;
+}
+
+- (void)tick {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!self.stockController.pictureInPictureActive) {
+        if (self.active || now > _startDeadline || !self.stockController) [self finish];
+        return;
+    }
+    if (!self.active) {
+        self.active = YES;
+        self.requestedStart = YES;
+        PiPSubLog(@"Native YouTube PiP active with caption observer");
+    }
+    if (now >= _nextTrackCheck) {
+        [self refreshCaptions];
+        _nextTrackCheck = now + 0.25;
+    }
+    double position = [self mediaTime];
+    if (_lastTick && isfinite(position) && isfinite(_lastPosition) &&
+        fabs(position - _lastPosition) > 2.5 + 4 * (now - _lastTick)) {
+        _jumpAt = now;
+        _jumpPosition = position;
+        PiPSubLog([NSString stringWithFormat:@"Native PiP playhead jumped %.2f to %.2f", _lastPosition, position]);
+    } else if (_jumpAt && now - _jumpAt >= 1.5) {
+        PiPSubLog([NSString stringWithFormat:@"Native PiP playhead after jump %.2f to %.2f", _jumpPosition, position]);
+        _jumpAt = 0;
+    }
+    _lastTick = now;
+    _lastPosition = position;
+    UIView *host = [self presentationHost];
+    if (!host || CGRectIsEmpty(host.bounds)) {
+        if (!_loggedMissingHost && now > _startDeadline) {
+            _loggedMissingHost = YES;
+            PiPSubLog(@"Native PiP caption surface is unavailable");
+        }
+        return;
+    }
+    BOOL moved = _strip.superview != host;
+    if (moved) {
+        [host addSubview:_strip];
+        PiPSubLog([NSString stringWithFormat:@"Attached captions to native PiP surface %@", NSStringFromClass(host.class)]);
+    } else if (host.subviews.lastObject != _strip) {
+        [host bringSubviewToFront:_strip];
+    }
+    NSString *caption = [self captionAtMediaTime:position];
+    CGRect bounds = host.bounds;
+    CGFloat scale = MIN(host.window.screen.scale, 2048.0 / MAX(bounds.size.width, bounds.size.height));
+    if (!moved && _hostScale == scale && CGRectEqualToRect(_hostBounds, bounds) &&
+        (_displayedCaption == caption || [_displayedCaption isEqualToString:caption])) return;
+    _hostBounds = bounds;
+    _hostScale = scale;
+    _displayedCaption = [caption copy];
+    CGRect rect = CGRectZero;
+    CGImageRef image = [_stripPainter copyCaptionStrip:caption videoWidth:lround(bounds.size.width * scale)
+        height:lround(bounds.size.height * scale) pixelRect:&rect];
+    _strip.image = image ? [UIImage imageWithCGImage:image scale:scale orientation:UIImageOrientationUp] : nil;
+    if (image) {
+        _strip.frame = CGRectMake(bounds.origin.x + rect.origin.x / scale, bounds.origin.y + rect.origin.y / scale,
+                                  rect.size.width / scale, rect.size.height / scale);
+        CGImageRelease(image);
+        if (!_loggedFirstCue) {
+            _loggedFirstCue = YES;
+            PiPSubLog(@"First caption drawn in native PiP window");
+        }
+    }
+}
+@end
+
+static PiPSubSession *PiPSubMakeSession(AVPictureInPictureController *stock, Class sessionClass) {
     AVPictureInPictureControllerContentSource *source = stock.contentSource;
     if (source.playerLayer || source.activeVideoCallContentViewController) return nil;
     id owner = [PiPSubControllerOwners objectForKey:stock] ?: stock.delegate;
@@ -1121,7 +1266,7 @@ static PiPSubSession *PiPSubMakeSession(AVPictureInPictureController *stock) {
         if (captionWindow && (!playerWindow || captionWindow == playerWindow)) caption = lastCaption;
     }
 
-    PiPSubSession *session = [PiPSubSession new];
+    PiPSubSession *session = [sessionClass new];
     session.stockController = stock;
     session.youtubeOwner = owner;
     session.stockDelegate = stock.delegate ?: owner;
@@ -1134,6 +1279,24 @@ static PiPSubSession *PiPSubMakeSession(AVPictureInPictureController *stock) {
     session.captionController = caption;
     session.startCompletions = [NSMutableArray array];
     return session;
+}
+
+static BOOL PiPSubCanUseNativeWindow(AVPictureInPictureController *stock) {
+    if (!stock.contentSource.sampleBufferDisplayLayer) return NO;
+    Class videoView = NSClassFromString(@"AVPictureInPictureSampleBufferDisplayLayerView");
+    return [stock respondsToSelector:@selector(pictureInPictureViewController)] ||
+        ([videoView instancesRespondToSelector:@selector(sourceLayer)] && [videoView instancesRespondToSelector:@selector(isPIPModeEnabled)]);
+}
+
+static void PiPSubPrepareNativeCaptions(AVPictureInPictureController *stock) {
+    if (!stock || !PiPSubIsEnabled() || !PiPSubCanUseNativeWindow(stock) || PiPSubCurrentSession) return;
+    if (PiPSubNativeSession.stockController == stock) return;
+    PiPNativeCaptionSession *session = (PiPNativeCaptionSession *)PiPSubMakeSession(stock, PiPNativeCaptionSession.class);
+    [session refreshCaptions];
+    if (![session hasCaptionTrack]) return;
+    [PiPSubNativeSession finish];
+    PiPSubNativeSession = session;
+    [session observe];
 }
 
 static BOOL PiPSubStockIsPaused(AVPictureInPictureController *stock) {
@@ -1155,7 +1318,8 @@ static void PiPSubPrepareAutomaticSession(void) {
     if (!stock || now < PiPSubRetryAutomaticAfter || !PiPSubIsEnabled() ||
         !PiPSubAllowsAutomaticStart(stock) || stock.pictureInPictureActive || PiPSubStockIsPaused(stock)) return;
 
-    PiPSubSession *session = PiPSubMakeSession(stock);
+    if (PiPSubCanUseNativeWindow(stock)) return; // YouPiP owns automatic entry on this controller.
+    PiPSubSession *session = PiPSubMakeSession(stock, PiPSubSession.class);
     if (!session) return;
     session.automatic = YES;
     __weak AVPictureInPictureController *weakStock = stock;
@@ -1182,6 +1346,10 @@ static BOOL PiPSubStart(AVPictureInPictureController *stock, PiPSubStartCompleti
     if (![NSThread isMainThread] || stock == PiPSubBypassController) return NO;
     PiPSubSession *current = PiPSubCurrentSession;
     if (stock == current.controller) return NO;
+    if (!current && PiPSubCanUseNativeWindow(stock)) {
+        PiPSubPrepareNativeCaptions(stock);
+        return NO; // Let the original start method and its completion run normally.
+    }
     if (stock == current.stockController) {
         if (completion) {
             if (current.active && !current.stopping) completion(nil);
@@ -1202,7 +1370,7 @@ static BOOL PiPSubStart(AVPictureInPictureController *stock, PiPSubStartCompleti
     if (current || stock.pictureInPictureActive || !PiPSubIsEnabled() ||
         UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return NO;
 
-    PiPSubSession *session = PiPSubMakeSession(stock);
+    PiPSubSession *session = PiPSubMakeSession(stock, PiPSubSession.class);
     if (!session) {
         PiPSubLog(@"Using stock PiP: no compatible YouTube sample-buffer controller");
         return NO;
@@ -1249,6 +1417,20 @@ static BOOL PiPSubStart(AVPictureInPictureController *stock, PiPSubStartCompleti
 }
 %end
 
+// AVKit hosts the original video remotely inside this view. Attach captions on
+// the presentation side of that boundary and leave YouTube's inline layer alone.
+%hook AVPictureInPictureSampleBufferDisplayLayerView
+- (void)layoutSubviews {
+    %orig;
+    if (![NSThread isMainThread] || ![self respondsToSelector:@selector(sourceLayer)] ||
+        ![self respondsToSelector:@selector(isPIPModeEnabled)]) return;
+    AVSampleBufferDisplayLayer *layer = self.sourceLayer;
+    if (!layer) return;
+    if (self.window && self.isPIPModeEnabled) [PiPSubHostedVideoViews setObject:self forKey:layer];
+    else if ([PiPSubHostedVideoViews objectForKey:layer] == self) [PiPSubHostedVideoViews removeObjectForKey:layer];
+}
+%end
+
 %hook AVSampleBufferDisplayLayer
 - (void)enqueueSampleBuffer:(CMSampleBufferRef)sample {
     PiPVideoFeed *feed = objc_getAssociatedObject(self, &PiPVideoFeedKey);
@@ -1279,8 +1461,18 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
         [current finish];
     }
     PiPSubLastStockStart = stock;
+    PiPSubPrepareNativeCaptions(stock);
     PiPSubLog([NSString stringWithFormat:@"Stock YouTube PiP started (app state %ld)",
                (long)UIApplication.sharedApplication.applicationState]);
+}
+
+static void PiPSubStockStopped(AVPictureInPictureController *stock) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ PiPSubStockStopped(stock); });
+        return;
+    }
+    if (PiPSubNativeSession.stockController == stock) [PiPSubNativeSession finish];
+    if (PiPSubLastStockStart == stock) PiPSubLastStockStart = nil;
 }
 
 %hook MLPIPController
@@ -1294,7 +1486,7 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
 }
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)controller {
     %orig;
-    if ([NSThread isMainThread] && PiPSubLastStockStart == controller) PiPSubLastStockStart = nil;
+    PiPSubStockStopped(controller);
 }
 %end
 
@@ -1309,7 +1501,7 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
 }
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)controller {
     %orig;
-    if ([NSThread isMainThread] && PiPSubLastStockStart == controller) PiPSubLastStockStart = nil;
+    PiPSubStockStopped(controller);
 }
 %end
 
@@ -1381,9 +1573,10 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     PiPSubPlayersByWindow = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubCaptionControllers = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
+    PiPSubHostedVideoViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.7, PiP seek playback recovery)");
+    PiPSubLog(@"=== launch === loaded (0.2.8, native PiP caption overlay)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1395,6 +1588,8 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
             PiPSubSession *session = PiPSubCurrentSession;
             if (session.automaticArmed) [session makePresentationViewVisible];
+            AVPictureInPictureController *stock = PiPSubLatestStockController;
+            if (stock && PiPSubAllowsAutomaticStart(stock) && !PiPSubStockIsPaused(stock)) PiPSubPrepareNativeCaptions(stock);
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
