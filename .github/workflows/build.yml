@@ -6,6 +6,8 @@ on:
     branches: [main, codex/pip-subtitles]
     paths:
       - 'PiPSubtitles.x'
+      - 'PiPSubtitleSettings.x'
+      - 'PiPSubtitlePreferences.m'
       - 'Header.h'
       - 'PiPCaptionTimeline.*'
       - 'PiPCaptionPainter.*'
@@ -29,7 +31,7 @@ jobs:
       - name: Test caption timing
         run: |
           clang -fobjc-arc -Wall -Wextra -Werror -I. -framework Foundation \
-            PiPCaptionTimeline.m tests/CaptionTimelineTests.m -o "$RUNNER_TEMP/caption-tests"
+            PiPCaptionTimeline.m PiPSubtitlePreferences.m tests/CaptionTimelineTests.m -o "$RUNNER_TEMP/caption-tests"
           "$RUNNER_TEMP/caption-tests"
 
       - name: Test caption layout on video pixels

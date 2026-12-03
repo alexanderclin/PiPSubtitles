@@ -44,6 +44,7 @@
 @end
 
 static void PiPSubLog(NSString *message) {
+    if (![NSUserDefaults.standardUserDefaults boolForKey:PiPSubLoggingKey]) return;
     NSLog(@"[PiPSubtitles] %@", message);
     NSURL *folder = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
                                                            inDomains:NSUserDomainMask] firstObject];
@@ -64,6 +65,10 @@ static void PiPSubLog(NSString *message) {
         NSLog(@"[PiPSubtitles] File log failed: %@", exception.name);
     }
 }
+
+// Updated on the main queue, where both PiP presentation paths select their captions.
+static BOOL PiPSubCaptionsEnabled;
+static NSTimeInterval PiPSubCaptionAdjustment;
 
 static id PiPSubValue(id object, NSString *key) {
     @try {
@@ -228,6 +233,7 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 @property (nonatomic, assign) BOOL automatic;
 @property (nonatomic, assign) BOOL automaticArmed;
 - (void)refreshCaptions;
+- (void)invalidateCaptionFrame;
 - (BOOL)hasCaptionTrack;
 - (double)mediaTime;
 - (NSString *)captionAtMediaTime:(double)mediaTime;
@@ -251,6 +257,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     NSUInteger _captionCount;
     NSString *_captionVideoID;
     PiPCaptionTimeline *_timeline;
+    BOOL _redrawCaption;
     NSTimeInterval _nextCaptionRefresh;
     NSTimeInterval _deadline;
     CFTimeInterval _lastFrameAt;
@@ -361,20 +368,25 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     double frameTime = NAN;
     CVPixelBufferRef frame = [_feed copyFrameAtTime:mediaTime presentationTime:&frameTime];
     BOOL independent = frame != NULL;
+    BOOL reused = !frame && _redrawCaption && _lastFrame && fabs(mediaTime - _lastFrameMediaTime) < 0.4;
+    if (reused) {
+        frame = CVPixelBufferRetain(_lastFrame);
+        caption = [self captionAtMediaTime:_lastFrameMediaTime];
+    }
     if (!frame) {
         if (_loggedIndependentFrame && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return NO;
         frame = [self copyVideoFrame];
         if (!frame) return NO;
-        if (frame == _lastReadbackFrame) {
+        if (frame == _lastReadbackFrame && !_redrawCaption) {
             CVPixelBufferRelease(frame);
             return NO;
         }
     }
-    if (frame == _lastFrame) {
+    if (frame == _lastFrame && !_redrawCaption) {
         CVPixelBufferRelease(frame);
         return NO;
     }
-    if (independent) caption = self.player.isPlayingAd ? nil : [_timeline textForVideoFrameAtTime:frameTime];
+    if (independent) caption = [self captionAtMediaTime:frameTime];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     id<AVQueuedSampleBufferRendering> renderer = self.videoView.displayLayer;
@@ -400,16 +412,17 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     CFArrayRef attachments = sample ? CMSampleBufferGetSampleAttachmentsArray(sample, true) : NULL;
     BOOL enqueued = attachments && CFArrayGetCount(attachments) > 0;
     if (enqueued) {
+        _redrawCaption = NO;
         CFMutableDictionaryRef attachment = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
         CFDictionarySetValue(attachment, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
         [renderer enqueueSampleBuffer:sample];
         if (_lastFrame) CVPixelBufferRelease(_lastFrame);
         else PiPSubLog(@"First VIDEO frame enqueued");
         _lastFrame = frame;
-        if (!independent) {
+        if (!independent && !reused) {
             if (_lastReadbackFrame) CVPixelBufferRelease(_lastReadbackFrame);
             _lastReadbackFrame = CVPixelBufferRetain(frame);
-        } else if (!_loggedIndependentFrame) {
+        } else if (independent && !_loggedIndependentFrame) {
             _loggedIndependentFrame = YES;
             PiPSubLog([NSString stringWithFormat:@"First frame from independent video decoder (frame/playhead %.0f ms)",
                 (frameTime - mediaTime) * 1000]);
@@ -843,8 +856,12 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (NSString *)captionAtMediaTime:(double)mediaTime {
-    if (self.player.isPlayingAd) return nil;
-    return isfinite(mediaTime) ? [_timeline textForVideoFrameAtTime:mediaTime] : [self visibleCaptionText];
+    if (!PiPSubCaptionsEnabled || self.player.isPlayingAd) return nil;
+    return isfinite(mediaTime) ? [_timeline textForVideoFrameAtTime:mediaTime adjustment:PiPSubCaptionAdjustment] : [self visibleCaptionText];
+}
+
+- (void)invalidateCaptionFrame {
+    _redrawCaption = YES;
 }
 
 - (void)beginFallback:(NSString *)reason {
@@ -1106,7 +1123,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 
 static BOOL PiPSubIsEnabled(void) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    return [defaults boolForKey:PiPSubtitlesKey] && ![defaults boolForKey:@"CompatibilityModeKey"];
+    return PiPSubCaptionsEnabled && ![defaults boolForKey:@"CompatibilityModeKey"];
 }
 
 static BOOL PiPSubIsYouTubeOwner(id owner) {
@@ -1184,6 +1201,8 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
         self.requestedStart = YES;
         PiPSubLog(@"Native YouTube PiP active with caption observer");
     }
+    _strip.hidden = !PiPSubCaptionsEnabled;
+    if (!PiPSubCaptionsEnabled) return;
     if (now >= _nextTrackCheck) {
         [self refreshCaptions];
         _nextTrackCheck = now + 0.25;
@@ -1575,11 +1594,30 @@ static void PiPSubStockStopped(AVPictureInPictureController *stock) {
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubHostedVideoViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.8, native PiP caption overlay)");
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    PiPSubRegisterDefaults(defaults);
+    PiPSubCaptionsEnabled = [defaults boolForKey:PiPSubtitlesKey];
+    PiPSubCaptionAdjustment = PiPSubTimingAdjustment(defaults);
+    PiPSubLog(@"=== launch === loaded (0.2.9, PiP subtitle settings)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:PiPSubPreferencesChanged object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if ([PiPSubLoggingKey isEqual:note.object]) {
+                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.9)");
+                return;
+            }
+            BOOL enabled = [defaults boolForKey:PiPSubtitlesKey];
+            NSTimeInterval adjustment = PiPSubTimingAdjustment(defaults);
+            if (enabled == PiPSubCaptionsEnabled && adjustment == PiPSubCaptionAdjustment) return;
+            PiPSubCaptionsEnabled = enabled;
+            PiPSubCaptionAdjustment = adjustment;
+            [PiPSubCurrentSession invalidateCaptionFrame];
+            AVPictureInPictureController *stock = PiPSubLastStockStart ?: PiPSubLatestStockController;
+            if (enabled && stock.pictureInPictureActive && !PiPSubNativeSession) PiPSubPrepareNativeCaptions(stock);
+            [PiPSubNativeSession tick];
+        }];
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
             PiPSubPrepareAutomaticSession();
         }];

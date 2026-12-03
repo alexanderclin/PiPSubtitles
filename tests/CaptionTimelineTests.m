@@ -1,4 +1,5 @@
 #import "PiPCaptionTimeline.h"
+#import "Header.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -48,11 +49,38 @@ int main(void) {
         Expect([rolling textAtTime:10.68], @"though you can't");
         Expect([rolling textAtTime:11.40], @"though you can't have,");
         Expect([rolling textAtTime:12.41], nil);
-        Expect([rolling textForVideoFrameAtTime:10.50], @"though you");
-        Expect([rolling textForVideoFrameAtTime:10.54], @"though you can't");
-        Expect([rolling textForVideoFrameAtTime:13.8], nil);
-        Expect([rolling textForVideoFrameAtTime:13.90], @"A new line");
-        Expect([rolling textForVideoFrameAtTime:NAN], nil);
+        NSString *suite = NSUUID.UUID.UUIDString;
+        NSUserDefaults *prefs = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        PiPSubRegisterDefaults(prefs);
+        if (![prefs boolForKey:PiPSubtitlesKey] || [prefs boolForKey:PiPSubLoggingKey] ||
+            [prefs boolForKey:PiPSubCustomTimingKey] || PiPSubTimingAdjustment(prefs) != 0) return 1;
+        NSTimeInterval adjustment = PiPSubTimingAdjustment(prefs);
+        Expect([rolling textForVideoFrameAtTime:10.50 adjustment:adjustment], @"though you");
+        Expect([rolling textForVideoFrameAtTime:10.54 adjustment:adjustment], @"though you can't");
+        Expect([rolling textForVideoFrameAtTime:13.8 adjustment:adjustment], nil);
+        Expect([rolling textForVideoFrameAtTime:13.90 adjustment:adjustment], @"A new line");
+        Expect([rolling textForVideoFrameAtTime:NAN adjustment:adjustment], nil);
+
+        [prefs setInteger:250 forKey:PiPSubOffsetKey];
+        if (PiPSubTimingAdjustment(prefs) != 0) return 1;
+        [prefs setBool:YES forKey:PiPSubCustomTimingKey];
+        Expect([rolling textForVideoFrameAtTime:13.7 adjustment:PiPSubTimingAdjustment(prefs)], @"A new line");
+        [prefs setInteger:-250 forKey:PiPSubOffsetKey];
+        Expect([rolling textForVideoFrameAtTime:14.0 adjustment:PiPSubTimingAdjustment(prefs)], nil);
+        Expect([rolling textForVideoFrameAtTime:14.2 adjustment:PiPSubTimingAdjustment(prefs)], @"A new line");
+        [prefs setBool:NO forKey:PiPSubCustomTimingKey];
+        [prefs setBool:NO forKey:PiPSubtitlesKey];
+        [prefs setBool:YES forKey:PiPSubLoggingKey];
+        NSUserDefaults *reopened = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        PiPSubRegisterDefaults(reopened);
+        if ([reopened boolForKey:PiPSubtitlesKey] || ![reopened boolForKey:PiPSubLoggingKey] ||
+            PiPSubSavedOffsetMS(reopened) != -250 || PiPSubTimingAdjustment(reopened) != 0) return 1;
+        Expect([rolling textForVideoFrameAtTime:14.0 adjustment:PiPSubTimingAdjustment(reopened)], @"A new line");
+        [reopened setInteger:NSIntegerMax forKey:PiPSubOffsetKey];
+        if (PiPSubSavedOffsetMS(reopened) != PiPSubMaximumOffsetMS) return 1;
+        [reopened setInteger:NSIntegerMin forKey:PiPSubOffsetKey];
+        if (PiPSubSavedOffsetMS(reopened) != -PiPSubMaximumOffsetMS) return 1;
+        [reopened removePersistentDomainForName:suite];
     }
     return 0;
 }

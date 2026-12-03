@@ -5,10 +5,18 @@ PiPSubtitles is a standalone dylib for YouTube with YouPiP, including apps run t
 ## Try captioned PiP
 
 1. Enable YouPiP. Keep **Legacy PiP** or **Compatibility Mode** off.
-2. In LiveContainer, import the matching `PiPSubtitles.dylib` into YouTube's app-specific tweak folder. Replace any earlier copy of PiPSubtitles in that folder and use a single copy of YouPiP.
+2. In LiveContainer, import the matching `pipsubtitles.dylib` into YouTube's app-specific tweak folder. Replace any earlier copy of PiPSubtitles in that folder and use a single copy of YouPiP.
 3. Open a captioned video, turn on **CC**, and wait for a caption to appear. Tap YouPiP's in-player button. To test swiping Home with the button enabled, also turn on **Unrestricted PiP Activation** in YouPiP.
 
 Version 0.2.8 uses YouTube's original PiP controller on systems exposing the native PiP presentation view. It draws a transparent strip of up to two caption lines in the floating window. YouTube and AVKit handle video, audio, play, pause, and ±10 directly. The overlay reads YouTube's playhead and leaves the selected stream, resolution, and frame rate under YouTube's control. The log records the first caption and the observed playhead before and after a jump.
+
+## PiP subtitle settings
+
+Open **YouTube Settings → PiP Subtitles**. In YTKACE, use YouTube's settings screen. Changes are saved for the app.
+
+- **PiP captions** starts enabled and follows the CC track you select in the player.
+- **Diagnostic logging** starts off. Enable it to write new events to `Documents/PiPSubtitles-log.txt` and the device console.
+- **Custom timing** applies your saved **Caption offset**. Enter 0–5000 milliseconds and choose **Show earlier** or **Show later**. For captions that lag, try 200 ms earlier. Turning custom timing off restores the timing from 0.2.8 and remembers the offset for next time.
 
 ## Automatic PiP and playback controls
 

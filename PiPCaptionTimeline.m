@@ -119,8 +119,8 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
     return lines.count ? [lines componentsJoinedByString:@"\n"] : nil;
 }
 
-- (NSString *)textForVideoFrameAtTime:(double)time {
+- (NSString *)textForVideoFrameAtTime:(double)time adjustment:(NSTimeInterval)adjustment {
     // Account for the short handoff from decoding/compositing to the floating window.
-    return [self textAtTime:time + 0.12];
+    return [self textAtTime:time + 0.12 + adjustment];
 }
 @end
