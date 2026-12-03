@@ -724,6 +724,7 @@ static void PiPSub_DumpHAMInfo(void) {
             for (unsigned int i = 0; ivars && i < ivarCount && i < 40; i++) {
                 PiPSub_Log(@"dump: %@ ivar %s %s", name, ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i]) ?: "");
             }
+            }
             if (ivars) free(ivars);
         }
     });
@@ -974,6 +975,20 @@ static void PiPSub_LogContentSourceDiagnostics(id curSource) {
                 PiPSub_Log(@"overlay: source ivar value %s = %p %@ %@", name ? name : "?", value, value ? NSStringFromClass([value class]) : @"(nil)", desc);
             }
         }
+        // 0.1.17: scalar ivar VALUES (the dump above lists only
+        // names/types for these) — read via ivar offset.
+        if (curSource) {
+            Ivar sizeIvar = class_getInstanceVariable([AVPictureInPictureControllerContentSource class], "_initialRenderSize");
+            if (sizeIvar) {
+                CGSize s = *(CGSize *)((char *)(__bridge void *)curSource + ivar_getOffset(sizeIvar));
+                PiPSub_Log(@"overlay: source scalar _initialRenderSize=%@", NSStringFromCGSize(s));
+            }
+            Ivar hasIvar = class_getInstanceVariable([AVPictureInPictureControllerContentSource class], "_hasInitialRenderSize");
+            if (hasIvar) {
+                BOOL b = *(BOOL *)((char *)(__bridge void *)curSource + ivar_getOffset(hasIvar));
+                PiPSub_Log(@"overlay: source scalar _hasInitialRenderSize=%d", b ? 1 : 0);
+            }
+        }
         if (ivars) free(ivars);
     } @catch (id ex) {
         PiPSub_Log(@"overlay: diag source exception: %@", ex);
@@ -1108,6 +1123,7 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
     static NSTimeInterval lastProbe = 0;
     static BOOL loggedNoView = NO;
     static BOOL loggedNoSelector = NO;
+    static int drawAttempts = 0;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (now - lastProbe < 1.0) return;
     lastProbe = now;
@@ -1144,7 +1160,75 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
         OSType fmt = CVPixelBufferGetPixelFormatType(pb);
         BOOL changed = (raw != PiPSub_LastDisplayedPixelBuffer);
         PiPSub_LastDisplayedPixelBuffer = raw;
-        PiPSub_Log(@"pixel probe: copyDisplayedPixelBuffer=%p %lux%lu fmt=%08x changed=%d", raw, (unsigned long)w, (unsigned long)h, (unsigned)fmt, changed ? 1 : 0);
+        char fourcc[5] = {(char)((fmt >> 24) & 0xFF), (char)((fmt >> 16) & 0xFF), (char)((fmt >> 8) & 0xFF), (char)(fmt & 0xFF), 0};
+        for (int i = 0; i < 4; i++) {
+            if (fourcc[i] < 32 || fourcc[i] >= 127) fourcc[i] = '.';
+        }
+        PiPSub_Log(@"pixel probe: copyDisplayedPixelBuffer=%p %lux%lu fmt=%08x (%s) changed=%d", raw, (unsigned long)w, (unsigned long)h, (unsigned)fmt, fourcc, changed ? 1 : 0);
+        // 0.1.17: identify the buffer before assuming the burn code can
+        // consume it — plane layout plus whether its base address locks.
+        size_t planeCount = CVPixelBufferGetPlaneCount(pb);
+        CVReturn lockStatus = CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        const void *base0 = NULL;
+        if (lockStatus == kCVReturnSuccess) {
+            base0 = planeCount > 0 ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : CVPixelBufferGetBaseAddress(pb);
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        }
+        NSMutableString *planes = [NSMutableString string];
+        for (size_t p = 0; p < planeCount && p < 3; p++) {
+            [planes appendFormat:@"p%lu=%lux%lu/%lu ", (unsigned long)p,
+             (unsigned long)CVPixelBufferGetWidthOfPlane(pb, p),
+             (unsigned long)CVPixelBufferGetHeightOfPlane(pb, p),
+             (unsigned long)CVPixelBufferGetBytesPerRowOfPlane(pb, p)];
+        }
+        PiPSub_Log(@"pixel probe: planes=%lu %@lock=%d base0=%@", (unsigned long)planeCount, planes, (int)lockStatus, base0 ? @"yes" : @"no");
+        // Draw test (at most 3 attempts, in memory only, never
+        // enqueued): build a sample buffer around the copied pixels at
+        // a cue time and run the real PiPSub_BurnCaption on it. A
+        // non-NULL result proves captions can be drawn into this
+        // format; NULL with text present proves the format is the
+        // blocker.
+        if (drawAttempts < 3) {
+            NSArray<NSDictionary *> *snap = nil;
+            @synchronized (PiPSub_Lock) { snap = PiPSub_Snapshot; }
+            if (snap.count > 0) {
+                drawAttempts++;
+                double t = [snap[0][@"start"] doubleValue] + 0.05;
+                NSString *text = PiPSub_CaptionTextForTime(t);
+                CMVideoFormatDescriptionRef fd = NULL;
+                OSStatus fdStatus = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fd);
+                CMSampleBufferRef sb = NULL;
+                OSStatus sbStatus = -1;
+                if (fdStatus == noErr && fd) {
+                    CMSampleTimingInfo timing;
+                    timing.duration = CMTimeMake(1, 30);
+                    timing.presentationTimeStamp = CMTimeMakeWithSeconds(t, 600);
+                    timing.decodeTimeStamp = CMTimeMakeWithSeconds(t, 600);
+                    sbStatus = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL, fd, &timing, &sb);
+                }
+                CMSampleBufferRef burned = NULL;
+                if (sb) {
+                    @try { burned = PiPSub_BurnCaption(sb); } @catch (id ex) {
+                        PiPSub_Log(@"pixel probe: draw test exception: %@", ex);
+                    }
+                }
+                if (burned) {
+                    CVImageBufferRef bib = CMSampleBufferGetImageBuffer(burned);
+                    PiPSub_Log(@"pixel probe: draw test #%d: burned OK %lux%lu fmt=%08x textLen=%lu",
+                               drawAttempts,
+                               (unsigned long)(bib ? CVPixelBufferGetWidth(bib) : 0),
+                               (unsigned long)(bib ? CVPixelBufferGetHeight(bib) : 0),
+                               (unsigned)(bib ? CVPixelBufferGetPixelFormatType(bib) : 0),
+                               (unsigned long)text.length);
+                    CFRelease(burned);
+                } else {
+                    PiPSub_Log(@"pixel probe: draw test #%d: BurnCaption NULL textLen=%lu fdStatus=%d sbStatus=%d",
+                               drawAttempts, (unsigned long)text.length, (int)fdStatus, (int)sbStatus);
+                }
+                if (sb) CFRelease(sb);
+                if (fd) CFRelease(fd);
+            }
+        }
         CFRelease((CFTypeRef)raw);
     } @catch (id ex) {
         PiPSub_Log(@"pixel probe: exception: %@", ex);
