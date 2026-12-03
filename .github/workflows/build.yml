@@ -8,6 +8,7 @@ on:
       - 'PiPSubtitles.x'
       - 'Header.h'
       - 'PiPCaptionTimeline.*'
+      - 'PiPCaptionPainter.*'
       - 'tests/**'
       - 'Makefile'
       - 'control'

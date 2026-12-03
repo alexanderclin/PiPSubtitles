@@ -2,8 +2,6 @@
 #import <AVKit/AVKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
-#import <VideoToolbox/VideoToolbox.h>
-#import <VideoToolbox/VTPixelTransferSession.h>
 #import <YouTubeHeader/HAMSBDLSampleBufferRenderingView.h>
 #import <YouTubeHeader/MLCaption.h>
 #import <YouTubeHeader/MLFormat3Captions.h>
@@ -14,6 +12,7 @@
 #import <YouTubeHeader/YTMainAppVideoPlayerOverlayViewController.h>
 #import <YouTubeHeader/YTPlayerViewController.h>
 #import "Header.h"
+#import "PiPCaptionPainter.h"
 #import "PiPCaptionTimeline.h"
 #include <math.h>
 
@@ -132,45 +131,6 @@ static void PiPSubNoteControllerOwner(id owner) {
 }
 @end
 
-@interface PiPSubContentController : AVPictureInPictureVideoCallViewController
-@property (nonatomic, strong) PiPSubVideoView *videoView;
-@property (nonatomic, strong) UILabel *caption;
-@end
-
-@implementation PiPSubContentController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = UIColor.blackColor;
-    self.videoView = [[PiPSubVideoView alloc] initWithFrame:self.view.bounds];
-    self.videoView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.videoView.displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-    [self.view addSubview:self.videoView];
-
-    self.caption = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.caption.backgroundColor = [UIColor colorWithWhite:0 alpha:0.82];
-    self.caption.textColor = UIColor.whiteColor;
-    self.caption.textAlignment = NSTextAlignmentCenter;
-    self.caption.numberOfLines = 3;
-    self.caption.layer.cornerRadius = 4;
-    self.caption.layer.masksToBounds = YES;
-    self.caption.hidden = YES;
-    [self.view addSubview:self.caption];
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    CGRect bounds = self.view.bounds;
-    CGFloat width = CGRectGetWidth(bounds) * 0.9;
-    if (width <= 12) return;
-    self.caption.font = [UIFont boldSystemFontOfSize:MAX(11, MIN(45, CGRectGetHeight(bounds) * 0.095))];
-    CGSize size = [self.caption sizeThatFits:CGSizeMake(width - 12, CGFLOAT_MAX)];
-    CGFloat textWidth = MIN(width, ceil(size.width) + 12);
-    CGFloat height = ceil(size.height) + 6;
-    CGFloat bottom = CGRectGetMaxY(bounds) - MAX(8, CGRectGetHeight(bounds) * 0.07);
-    self.caption.frame = CGRectMake(CGRectGetMidX(bounds) - textWidth / 2, bottom - height, textWidth, height);
-}
-@end
-
 typedef void (^PiPSubStartCompletion)(NSError *);
 typedef void (^PiPSubStopCompletion)(void);
 typedef void (^PiPSubFallback)(PiPSubStartCompletion);
@@ -185,15 +145,16 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
         (PiPSubHasBackgroundAutoStart(controller) && controller.canStartAutomaticallyWhenEnteringBackground);
 }
 
-@interface PiPSubSession : NSObject <AVPictureInPictureControllerDelegate>
+@interface PiPSubSession : NSObject <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
 @property (nonatomic, weak) AVPictureInPictureController *stockController;
 @property (nonatomic, weak) id<AVPictureInPictureControllerDelegate> stockDelegate;
+@property (nonatomic, weak) id<AVPictureInPictureSampleBufferPlaybackDelegate> playbackDelegate;
 @property (nonatomic, weak) HAMSBDLSampleBufferRenderingView *sourceView;
 @property (nonatomic, weak) UIView *anchorView;
 @property (nonatomic, weak) AVSampleBufferDisplayLayer *sourceLayer;
 @property (nonatomic, weak) YTPlayerViewController *player;
 @property (nonatomic, weak) YTFormat3CaptionViewController *captionController;
-@property (nonatomic, strong) PiPSubContentController *content;
+@property (nonatomic, strong) PiPSubVideoView *videoView;
 @property (nonatomic, strong) AVPictureInPictureController *controller;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, copy) PiPSubFallback fallback;
@@ -225,10 +186,11 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     CFTimeInterval _lastFrameAt;
     double _lastFrameMediaTime;
     CVPixelBufferRef _lastFrame;
-    CVPixelBufferPoolRef _transferPool;
-    void *_transferSession; // VTPixelTransferSession requires iOS 16.
-    size_t _transferWidth;
-    size_t _transferHeight;
+    PiPCaptionPainter *_painter;
+    NSString *_lastCaption;
+    CMTimebaseRef _clock;
+    BOOL _paused;
+    BOOL _hasPlaybackState;
     BOOL _loggedCaption;
     BOOL _restoreStockInlineAuto;
     BOOL _restoreStockBackgroundAuto;
@@ -237,8 +199,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 
 - (void)dealloc {
     if (_lastFrame) CVPixelBufferRelease(_lastFrame);
-    if (_transferPool) CVPixelBufferPoolRelease(_transferPool);
-    if (_transferSession) CFRelease(_transferSession);
+    if (_clock) CFRelease(_clock);
 }
 
 - (void)refreshCaptions {
@@ -281,77 +242,34 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     PiPSubLog([NSString stringWithFormat:@"Caption track updated (%lu cues)", (unsigned long)cues.count]);
 }
 
-- (CVPixelBufferRef)newDisplayBufferFromFrame:(CVPixelBufferRef)frame CF_RETURNS_RETAINED {
-    OSType format = CVPixelBufferGetPixelFormatType(frame);
-    if (format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-        format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-        format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
-        return CVPixelBufferRetain(frame);
-    }
-    if (@available(iOS 16.0, *)) {
-        if (!_transferSession) {
-            VTPixelTransferSessionRef session = NULL;
-            if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &session) != noErr) return NULL;
-            _transferSession = session;
-        }
-        size_t width = CVPixelBufferGetWidth(frame), height = CVPixelBufferGetHeight(frame);
-        if (_transferWidth != width || _transferHeight != height) {
-            if (_transferPool) CVPixelBufferPoolRelease(_transferPool);
-            _transferPool = NULL;
-            _transferWidth = width;
-            _transferHeight = height;
-        }
-        if (!_transferPool) {
-            NSDictionary *attributes = @{
-                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-                (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
-                (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
-                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-            };
-            if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attributes,
-                                        &_transferPool) != kCVReturnSuccess) return NULL;
-        }
-        CVPixelBufferRef converted = NULL;
-        NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @6};
-        if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, _transferPool,
-                (__bridge CFDictionaryRef)limit, &converted) != kCVReturnSuccess) return NULL;
-        if (VTPixelTransferSessionTransferImage((VTPixelTransferSessionRef)_transferSession, frame, converted) == noErr) {
-            return converted;
-        }
-        CVPixelBufferRelease(converted);
-    }
-    return NULL;
-}
-
 - (CVPixelBufferRef)copyVideoFrame CF_RETURNS_RETAINED {
     HAMSBDLSampleBufferRenderingView *view = self.sourceView;
     if ([view respondsToSelector:@selector(copyDisplayedPixelBuffer)]) {
         CVPixelBufferRef frame = [view copyDisplayedPixelBuffer];
         if (frame) return frame;
     }
-    if (@available(iOS 17.0, *)) {
+    if (@available(iOS 17.4, *)) {
         return [self.sourceLayer.sampleBufferRenderer copyDisplayedPixelBuffer];
     }
     return NULL;
 }
 
-- (BOOL)renderFrameAtTime:(double)mediaTime {
+- (BOOL)renderFrameAtTime:(double)mediaTime caption:(NSString *)caption {
     CVPixelBufferRef frame = [self copyVideoFrame];
     if (!frame) return NO;
-    if (frame == _lastFrame) {
+    if (frame == _lastFrame && (caption == _lastCaption || [caption isEqualToString:_lastCaption])) {
         CVPixelBufferRelease(frame);
         return NO;
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    id<AVQueuedSampleBufferRendering> renderer = self.content.videoView.displayLayer;
-    if (@available(iOS 17.0, *)) renderer = self.content.videoView.displayLayer.sampleBufferRenderer;
+    id<AVQueuedSampleBufferRendering> renderer = self.videoView.displayLayer;
+    if (@available(iOS 17.0, *)) renderer = self.videoView.displayLayer.sampleBufferRenderer;
     if (!renderer.readyForMoreMediaData) {
         CVPixelBufferRelease(frame);
         return NO;
     }
-    CVPixelBufferRef displayBuffer = [self newDisplayBufferFromFrame:frame];
+    CVPixelBufferRef displayBuffer = [_painter copyFrame:frame caption:caption];
     if (!displayBuffer) {
         CVPixelBufferRelease(frame);
         return NO;
@@ -360,7 +278,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     CMSampleBufferRef sample = NULL;
     if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, displayBuffer, &format) == noErr) {
         // The image already corresponds to the player playhead. Avoid applying a second clock.
-        CMSampleTimingInfo timing = { kCMTimeInvalid, CMClockGetTime(CMClockGetHostTimeClock()), kCMTimeInvalid };
+        CMSampleTimingInfo timing = { kCMTimeInvalid, CMTimebaseGetTime(_clock), kCMTimeInvalid };
         CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, displayBuffer, format, &timing, &sample);
     }
     if (format) CFRelease(format);
@@ -373,10 +291,13 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         if (_lastFrame) CVPixelBufferRelease(_lastFrame);
         else PiPSubLog(@"First VIDEO frame enqueued");
         _lastFrame = frame;
+        _lastCaption = [caption copy];
         _lastFrameAt = CACurrentMediaTime();
         _lastFrameMediaTime = mediaTime;
-        CGSize size = CGSizeMake(CVPixelBufferGetWidth(displayBuffer), CVPixelBufferGetHeight(displayBuffer));
-        if (!CGSizeEqualToSize(size, self.content.preferredContentSize)) self.content.preferredContentSize = size;
+        if (caption.length && !_loggedCaption) {
+            _loggedCaption = YES;
+            PiPSubLog(@"First caption drawn into the video");
+        }
     } else {
         CVPixelBufferRelease(frame);
     }
@@ -389,26 +310,36 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 - (NSString *)prepare {
     if (![AVPictureInPictureController isPictureInPictureSupported]) return @"AVKit reports PiP is unsupported";
     if (![self.sourceView respondsToSelector:@selector(copyDisplayedPixelBuffer)]) {
-        if (@available(iOS 17.0, *)) {
+        if (@available(iOS 17.4, *)) {
             if (!self.sourceLayer.sampleBufferRenderer) return @"Decoded video view unavailable";
         } else {
             return @"Decoded video view unavailable";
         }
     }
-    if (!PiPSubVisibleWindow(self.anchorView)) return @"YouTube has no visible source view for AVKit";
+    UIView *anchor = self.anchorView;
+    if (!PiPSubVisibleWindow(anchor) || !anchor.superview) return @"YouTube has no visible source view for AVKit";
     [self refreshCaptions];
     if (!_timeline.hasCues) {
         return self.captionController ? @"Caption view has no selected, readable track" : @"YouTube caption view unavailable";
     }
 
-    self.content = [PiPSubContentController new];
-    [self.content loadViewIfNeeded];
-    AVPictureInPictureControllerContentSource *source = [[AVPictureInPictureControllerContentSource alloc]
-        initWithActiveVideoCallSourceView:self.anchorView contentViewController:self.content];
-    self.controller = [[AVPictureInPictureController alloc] initWithContentSource:source];
-    if (!self.controller) return @"AVKit could not create the caption controller";
-    self.controller.delegate = self;
-    self.controller.canStartPictureInPictureAutomaticallyFromInline = NO;
+    if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(), &_clock) != noErr) {
+        return @"Could not create the PiP playback clock";
+    }
+    _painter = [PiPCaptionPainter new];
+    self.videoView = [[PiPSubVideoView alloc] initWithFrame:anchor.frame];
+    self.videoView.userInteractionEnabled = NO;
+    self.videoView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.videoView.displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+    self.videoView.displayLayer.controlTimebase = _clock;
+    // Behind YouTube's opaque video, while still in the view hierarchy for AVKit.
+    [anchor.superview insertSubview:self.videoView belowSubview:anchor];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.videoView.leadingAnchor constraintEqualToAnchor:anchor.leadingAnchor],
+        [self.videoView.trailingAnchor constraintEqualToAnchor:anchor.trailingAnchor],
+        [self.videoView.topAnchor constraintEqualToAnchor:anchor.topAnchor],
+        [self.videoView.bottomAnchor constraintEqualToAnchor:anchor.bottomAnchor],
+    ]];
     self.stopCompletions = [NSMutableArray array];
     _deadline = CACurrentMediaTime() + (self.automatic ? 3 : 1.5);
     __weak PiPSubSession *weakSelf = self;
@@ -417,6 +348,35 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     }];
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
     return nil;
+}
+
+- (void)createControllerAfterPreroll {
+    if (self.controller || !_lastFrame) return;
+    AVPictureInPictureControllerContentSource *source = [[AVPictureInPictureControllerContentSource alloc]
+        initWithSampleBufferDisplayLayer:self.videoView.displayLayer playbackDelegate:self];
+    self.controller = [[AVPictureInPictureController alloc] initWithContentSource:source];
+    self.controller.delegate = self;
+    self.controller.canStartPictureInPictureAutomaticallyFromInline = NO;
+    self.controller.requiresLinearPlayback = self.stockController.requiresLinearPlayback;
+}
+
+- (void)updatePlaybackClockAtTime:(double)seconds {
+    BOOL paused = [self pictureInPictureControllerIsPlaybackPaused:self.controller];
+    CMTimebaseRef source = self.sourceLayer.controlTimebase;
+    double sourceRate = source ? CMTimebaseGetEffectiveRate(source) : 1;
+    double rate = paused ? 0 : (sourceRate > 0 ? sourceRate : 1);
+    double current = CMTimeGetSeconds(CMTimebaseGetTime(_clock));
+    if (isfinite(seconds) && (!_hasPlaybackState || !isfinite(current) || fabs(current - seconds) > 0.2)) {
+        CMTimebaseSetRateAndAnchorTime(_clock, rate, CMTimeMakeWithSeconds(MAX(0, seconds), 600),
+                                        CMClockGetTime(CMClockGetHostTimeClock()));
+    } else if (rate != CMTimebaseGetRate(_clock)) {
+        CMTimebaseSetRate(_clock, rate);
+    }
+    if (!_hasPlaybackState || _paused != paused) {
+        _hasPlaybackState = YES;
+        _paused = paused;
+        [self.controller invalidatePlaybackState];
+    }
 }
 
 - (void)armAutomaticStart {
@@ -497,16 +457,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     if (!player.isPlayingAd) {
         text = isfinite(mediaTime) ? [_timeline textAtTime:mediaTime] : [self visibleCaptionText];
     }
-    UILabel *caption = self.content.caption;
-    if (caption.text != text && ![caption.text isEqualToString:text]) {
-        caption.text = text;
-        caption.hidden = text.length == 0;
-        [self.content.view setNeedsLayout];
-        if (text.length && !_loggedCaption) {
-            _loggedCaption = YES;
-            PiPSubLog(@"First caption laid out");
-        }
-    }
+    [self updatePlaybackClockAtTime:mediaTime];
     if (self.automatic && !self.requestedStart && !self.active) {
         AVPictureInPictureController *stock = self.stockController;
         if (!stock || stock.pictureInPictureActive || !_timeline.hasCues ||
@@ -516,7 +467,8 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
             return;
         }
         if (now >= _nextStandbyFrame) {
-            [self renderFrameAtTime:mediaTime];
+            [self renderFrameAtTime:mediaTime caption:text];
+            [self createControllerAfterPreroll];
             _nextStandbyFrame = now + 1.0 / 6.0;
         }
         if (!self.automaticArmed && _lastFrame && self.controller.pictureInPicturePossible) {
@@ -530,7 +482,8 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         }
         return;
     }
-    [self renderFrameAtTime:mediaTime];
+    [self renderFrameAtTime:mediaTime caption:text];
+    [self createControllerAfterPreroll];
     if (!self.requestedStart && _lastFrame && self.controller.pictureInPicturePossible) {
         self.requestedStart = YES;
         _deadline = now + 4;
@@ -551,6 +504,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     [self.timer invalidate];
     self.timer = nil;
     self.controller.delegate = nil;
+    [self.videoView removeFromSuperview];
     if (PiPSubCurrentSession == self) PiPSubCurrentSession = nil;
     for (PiPSubStopCompletion completion in completions) completion();
 }
@@ -643,6 +597,70 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         completion(NO);
     }
 }
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)controller setPlaying:(BOOL)playing {
+    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
+    if ([delegate respondsToSelector:_cmd]) {
+        [delegate pictureInPictureController:self.stockController setPlaying:playing];
+    }
+    [controller invalidatePlaybackState];
+}
+
+- (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)controller {
+    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
+    if ([delegate respondsToSelector:_cmd]) {
+        return [delegate pictureInPictureControllerIsPlaybackPaused:self.stockController];
+    }
+    CMTimebaseRef source = self.sourceLayer.controlTimebase;
+    return source && CMTimebaseGetEffectiveRate(source) == 0;
+}
+
+- (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)controller {
+    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
+    if ([delegate respondsToSelector:_cmd]) {
+        CMTimeRange range = [delegate pictureInPictureControllerTimeRangeForPlayback:self.stockController];
+        if (CMTIMERANGE_IS_VALID(range) &&
+            (CMTIME_IS_POSITIVE_INFINITY(range.duration) || CMTimeRangeContainsTime(range, CMTimebaseGetTime(_clock)))) {
+            return range;
+        }
+    }
+    YTPlayerViewController *player = self.player;
+    double duration = [player respondsToSelector:@selector(currentVideoTotalMediaTime)] ?
+        [player currentVideoTotalMediaTime] : NAN;
+    double now = CMTimeGetSeconds(CMTimebaseGetTime(_clock));
+    if (isfinite(duration) && duration > 0 && isfinite(now) && now <= duration + 1) {
+        return CMTimeRangeMake(kCMTimeZero, CMTimeMakeWithSeconds(MAX(duration, now + 0.01), 600));
+    }
+    return _lastFrame ? CMTimeRangeMake(kCMTimeZero, kCMTimePositiveInfinity) : kCMTimeRangeInvalid;
+}
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)controller
+         didTransitionToRenderSize:(CMVideoDimensions)size {
+    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
+    if ([delegate respondsToSelector:_cmd]) {
+        [delegate pictureInPictureController:self.stockController didTransitionToRenderSize:size];
+    }
+}
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)controller skipByInterval:(CMTime)interval
+                completionHandler:(void (^)(void))completion {
+    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
+    if ([delegate respondsToSelector:_cmd]) {
+        [delegate pictureInPictureController:self.stockController skipByInterval:interval completionHandler:completion];
+    } else {
+        double seconds = [self mediaTime] + CMTimeGetSeconds(interval);
+        if (isfinite(seconds) && [self.player respondsToSelector:@selector(seekToTime:)]) {
+            [self.player seekToTime:MAX(0, seconds)];
+        }
+        completion();
+    }
+}
+
+- (BOOL)pictureInPictureControllerShouldProhibitBackgroundAudioPlayback:(AVPictureInPictureController *)controller {
+    id<AVPictureInPictureSampleBufferPlaybackDelegate> delegate = self.playbackDelegate;
+    return [delegate respondsToSelector:_cmd] &&
+        [delegate pictureInPictureControllerShouldProhibitBackgroundAudioPlayback:self.stockController];
+}
 @end
 
 static BOOL PiPSubIsEnabled(void) {
@@ -685,6 +703,7 @@ static PiPSubSession *PiPSubMakeSession(AVPictureInPictureController *stock) {
     PiPSubSession *session = [PiPSubSession new];
     session.stockController = stock;
     session.stockDelegate = stock.delegate ?: owner;
+    session.playbackDelegate = source.sampleBufferPlaybackDelegate ?: owner;
     session.sourceView = view;
     session.sourceLayer = layer;
     session.anchorView = PiPSubVisibleWindow(view) ? view : player.viewIfLoaded;
@@ -911,7 +930,7 @@ static void PiPSubStockStarted(AVPictureInPictureController *stock) {
     PiPSubRenderingViews = [NSMapTable weakToWeakObjectsMapTable];
     PiPSubControllerOwners = [NSMapTable weakToWeakObjectsMapTable];
     [NSUserDefaults.standardUserDefaults registerDefaults:@{PiPSubtitlesKey: @YES}];
-    PiPSubLog(@"=== launch === loaded (0.2.1, automatic captioned PiP)");
+    PiPSubLog(@"=== launch === loaded (0.2.2, native media PiP with captions)");
     %init;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
