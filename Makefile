@@ -9,7 +9,7 @@ INSTALL_TARGET_PROCESSES = YouTube
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = PiPSubtitles
-$(TWEAK_NAME)_FILES = PiPSubtitles.x
+$(TWEAK_NAME)_FILES = PiPSubtitles.x PiPCaptionTimeline.m
 $(TWEAK_NAME)_CFLAGS = -fobjc-arc
 $(TWEAK_NAME)_FRAMEWORKS = AVFoundation AVKit UIKit CoreGraphics CoreMedia CoreVideo VideoToolbox QuartzCore
 
