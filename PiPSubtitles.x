@@ -1734,7 +1734,7 @@ static void PiPSub_DumpPlayerItem(AVPlayerItem *item, NSString *context) {
                 PiPSub_Log(@"legacy diag [%@]: group %@ = (none)", context, characteristic);
                 continue;
             }
-            AVMediaSelection *selection = item.mediaSelection;
+            AVMediaSelection *selection = item.currentMediaSelection;
             AVMediaSelectionOption *selected = selection ? [selection selectedMediaOptionInMediaSelectionGroup:group] : nil;
             PiPSub_Log(@"legacy diag [%@]: group %@ options=%lu selected=%@",
                        context, characteristic, (unsigned long)group.options.count,
