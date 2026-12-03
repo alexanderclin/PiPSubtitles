@@ -350,24 +350,6 @@ static void PiPSub_NoteCaptionController(id vc) {
 static void PiPSub_OverlaySetText(NSString *text);
 static BOOL PiPSub_TriedSwap;
 static void PiPSub_ProbeDisplayedPixelBuffer(void);
-// 0.1.21: no-encode pipeline statics. The pipeline feeds the tweak's
-// own fresh AVSampleBufferDisplayLayer (never HAM's layer) with
-// copied -> transferred -> burned pixel buffers wrapped in sample
-// buffers; no VTCompressionSession anywhere (its creation crashes
-// under LiveContainer, 0.1.19/0.1.20).
-static AVSampleBufferDisplayLayer *PiPSub_OwnLayer;
-static AVPictureInPictureControllerContentSource *PiPSub_OwnSource;
-static NSTimer *PiPSub_PipelineTimer;
-static double PiPSub_LastRendererPTS = -1;
-static double PiPSub_LastRendererHostTime = 0;
-static double PiPSub_LastEnqueuedPTS = -1;
-static void *PiPSub_PipelineTransferSessionOpaque;
-static BOOL PiPSub_PipelineTransferFailed;
-static int PiPSub_PipelineTicks;
-static int PiPSub_PipelineEnqueued;
-static int PiPSub_PipelineDropped;
-static double PiPSub_PipelineTickMsTotal;
-static void PiPSub_PipelineTick(void);
 // 0.1.22: legacy diagnostic helpers (defined below %group, called from
 // the PiP-start hooks and the AVPlayer/AVPlayerItem hooks).
 static void PiPSub_LogLegacyModeOnce(void);
@@ -384,19 +366,8 @@ static void PiPSub_StartRefreshTimer(void) {
         PiPSub_ProbeDisplayedPixelBuffer();
     }];
     PiPSub_LogLegacyModeOnce();
-    // 0.1.22: the no-encode pipeline stays off in legacy mode — legacy
-    // PiP is a real AVPlayerLayer feed, not the sample-buffer path, and
-    // the foreign content source that crashed 0.1.21 must never be
-    // offered there either (gated in PiPSub_NewContentSource too).
-    if (LegacyPiP()) return;
-    // 0.1.21: the no-encode pipeline runs at ~30fps while PiP is
-    // active, driven by the same main-runloop timer mechanism as the
-    // refresh timer (which provably fires during PiP).
-    [PiPSub_PipelineTimer invalidate];
-    PiPSub_PipelineTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0) repeats:YES block:^(NSTimer *timer) {
-        if (!PiPSub_PiPActive) { [timer invalidate]; PiPSub_PipelineTimer = nil; return; }
-        PiPSub_PipelineTick();
-    }];
+    // 0.1.23 overlay test: no pipeline timer — the foreign-source
+    // pipeline is gone; only the caption layer on HAM's own layer runs.
 }
 
 static void PiPSub_StopRefreshTimer(void) {
@@ -408,11 +379,6 @@ static void PiPSub_StopRefreshTimer(void) {
     PiPSub_RefreshTimer = nil;
     PiPSub_TriedSwap = NO;
     PiPSub_OverlaySetText(@"");
-    [PiPSub_PipelineTimer invalidate];
-    PiPSub_PipelineTimer = nil;
-    if (PiPSub_OwnLayer) [PiPSub_OwnLayer flush];
-    PiPSub_LastRendererPTS = -1;
-    PiPSub_LastEnqueuedPTS = -1;
 }
 
 static NSString *PiPSub_CaptionTextForTime(CFTimeInterval t) {
@@ -971,6 +937,7 @@ static void PiPSub_InstallHAMSBDLHook(void) {
 // show whether the swap happened; the PiP window itself is the verdict.
 static CALayer *PiPSub_OverlayHostLayer;
 static CATextLayer *PiPSub_OverlayTextLayer;
+static CATextLayer *PiPSub_OverlayBadgeLayer;
 static NSString *PiPSub_OverlayLastText;
 static __weak AVPictureInPictureController *PiPSub_PiPController;
 // 0.1.16 diagnostic: swaps are OFF. 0.1.14/0.1.15 proved a source
@@ -1083,20 +1050,25 @@ static void PiPSub_OverlayAttachOnMain(CALayer *host) {
     if (PiPSub_OverlayHostLayer == host && PiPSub_OverlayTextLayer) {
         if (b.size.width > 0) {
             PiPSub_OverlayTextLayer.frame = CGRectMake(b.size.width * 0.06, b.size.height * 0.78, b.size.width * 0.88, b.size.height * 0.18);
+            if (PiPSub_OverlayBadgeLayer) PiPSub_OverlayBadgeLayer.frame = CGRectMake(8, 8, 110, 26);
         }
         return;
     }
     [PiPSub_OverlayTextLayer removeFromSuperlayer];
+    [PiPSub_OverlayBadgeLayer removeFromSuperlayer];
+    PiPSub_OverlayBadgeLayer = nil;
     PiPSub_OverlayTextLayer = nil;
     PiPSub_OverlayHostLayer = host;
     PiPSub_OverlayLastText = nil;
     PiPSub_TriedSwap = NO;
     CATextLayer *tl = [CATextLayer layer];
     tl.contentsScale = [UIScreen mainScreen].scale;
-    tl.fontSize = 20;
-    tl.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:20];
+    // 0.1.23: bigger and more opaque so caption text is legible in the
+    // small PiP window if sublayers composite at all.
+    tl.fontSize = 28;
+    tl.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:28];
     tl.foregroundColor = [UIColor whiteColor].CGColor;
-    tl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55].CGColor;
+    tl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7].CGColor;
     tl.alignmentMode = kCAAlignmentCenter;
     tl.wrapped = YES;
     tl.truncationMode = kCATruncationNone;
@@ -1106,7 +1078,24 @@ static void PiPSub_OverlayAttachOnMain(CALayer *host) {
     }
     [host addSublayer:tl];
     PiPSub_OverlayTextLayer = tl;
-    PiPSub_Log(@"overlay: attached to %@ bounds=%@ pipActive=%d", NSStringFromClass([host class]), NSStringFromCGRect(b), PiPSub_PiPActive ? 1 : 0);
+    // 0.1.23: an always-on badge proving sublayer compositing
+    // independent of whether any caption text exists right now. If the
+    // badge shows in PiP but captions don't, the feed is broken; if
+    // neither shows, PiP doesn't composite sublayers at all.
+    CATextLayer *badge = [CATextLayer layer];
+    badge.contentsScale = [UIScreen mainScreen].scale;
+    badge.fontSize = 15;
+    badge.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:15];
+    badge.foregroundColor = [UIColor blackColor].CGColor;
+    badge.backgroundColor = [UIColor yellowColor].CGColor;
+    badge.alignmentMode = kCAAlignmentCenter;
+    badge.string = @"PIP-TEST";
+    if (b.size.width > 0) {
+        badge.frame = CGRectMake(8, 8, 110, 26);
+    }
+    [host addSublayer:badge];
+    PiPSub_OverlayBadgeLayer = badge;
+    PiPSub_Log(@"overlay: attached to %@ bounds=%@ pipActive=%d badge=%p", NSStringFromClass([host class]), NSStringFromCGRect(b), PiPSub_PiPActive ? 1 : 0, badge);
     PiPSub_TrySwapContentSource();
 }
 static IMP PiPSub_OrigDisplayLayer = NULL;
@@ -1158,140 +1147,6 @@ static void PiPSub_ProbePixelBufferRenderingView(void) {
         }
     } @catch (id ex) {
         PiPSub_Log(@"pixel probe: exception: %@", ex);
-    }
-}
-// 0.1.21: no-encode pipeline. The tweak's own fresh display layer
-// (never HAM's layer — live-swapping onto HAM's layer crashed PiP in
-// 0.1.14/0.1.15) is fed directly with copied, transferred, burned
-// pixel buffers wrapped in sample buffers. AVSampleBufferDisplayLayer
-// displays uncompressed pixel buffers as-is, so no encoder is needed
-// — and none can exist here, since VTCompressionSessionCreate crashes
-// under LiveContainer (0.1.19/0.1.20).
-static void PiPSub_EnsureOwnLayer(void) {
-    if (PiPSub_OwnLayer) return;
-    void (^create)(void) = ^{
-        if (PiPSub_OwnLayer) return;
-        AVSampleBufferDisplayLayer *layer = [AVSampleBufferDisplayLayer layer];
-        layer.videoGravity = AVLayerVideoGravityResizeAspect;
-        layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        PiPSub_OwnLayer = layer;
-        PiPSub_Log(@"pipeline: own layer created %p", layer);
-    };
-    if ([NSThread isMainThread]) {
-        create();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), create);
-    }
-}
-
-static CVPixelBufferRef PiPSub_PipelineTransferTo420v(CVPixelBufferRef src, size_t w, size_t h) {
-    if (PiPSub_PipelineTransferFailed) return NULL;
-    if (@available(iOS 16.0, *)) {
-        VTPixelTransferSessionRef session = (VTPixelTransferSessionRef)PiPSub_PipelineTransferSessionOpaque;
-        if (!session) {
-            OSStatus cs = VTPixelTransferSessionCreate(kCFAllocatorDefault, &session);
-            if (cs != noErr || !session) {
-                PiPSub_PipelineTransferFailed = YES;
-                PiPSub_Log(@"pipeline: transfer session create failed status=%d", (int)cs);
-                return NULL;
-            }
-            PiPSub_PipelineTransferSessionOpaque = (void *)session;
-        }
-        CFMutableDictionaryRef pbAttrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFDictionaryRef emptyDict = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        if (pbAttrs && emptyDict) CFDictionarySetValue(pbAttrs, kCVPixelBufferIOSurfacePropertiesKey, emptyDict);
-        if (emptyDict) CFRelease(emptyDict);
-        CVPixelBufferRef dst = NULL;
-        OSStatus c = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, pbAttrs, &dst);
-        if (pbAttrs) CFRelease(pbAttrs);
-        if (c != kCVReturnSuccess || !dst) return NULL;
-        OSStatus x = VTPixelTransferSessionTransferImage(session, src, dst);
-        if (x != noErr) {
-            CVPixelBufferRelease(dst);
-            return NULL;
-        }
-        return dst;
-    }
-    return NULL;
-}
-
-static void PiPSub_PipelineTick(void) {
-    if (!PiPSub_PiPActive || !PiPSub_OwnLayer || LegacyPiP()) return;
-    id view = PiPSub_RenderingView;
-    if (!view || ![view respondsToSelector:@selector(copyDisplayedPixelBuffer)]) return;
-    if (PiPSub_LastRendererPTS < 0) return;
-    double tickStart = CACurrentMediaTime();
-    PiPSub_PipelineTicks++;
-    // Media time: last renderer PTS plus elapsed wall time. If the
-    // renderer has been silent for >0.5s the video is paused or
-    // stalled, so freeze at the last PTS instead of drifting forward.
-    double elapsed = CACurrentMediaTime() - PiPSub_LastRendererHostTime;
-    double mediaTime = (elapsed > 0.5) ? PiPSub_LastRendererPTS : PiPSub_LastRendererPTS + elapsed;
-    if (mediaTime < 0) mediaTime = 0;
-    // Seek backwards (or a new video): flush so stale frames don't
-    // linger on the layer.
-    if (PiPSub_LastEnqueuedPTS >= 0 && mediaTime < PiPSub_LastEnqueuedPTS - 0.25) {
-        [PiPSub_OwnLayer flush];
-        PiPSub_Log(@"pipeline: seek back mediaTime=%.2f lastEnqueued=%.2f, flushed layer", mediaTime, PiPSub_LastEnqueuedPTS);
-        PiPSub_LastEnqueuedPTS = -1;
-    }
-    // Don't re-enqueue the same (frozen) frame at the same PTS.
-    if (PiPSub_LastEnqueuedPTS >= 0 && mediaTime <= PiPSub_LastEnqueuedPTS) return;
-    CVPixelBufferRef raw = NULL;
-    @try {
-        raw = ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(view, @selector(copyDisplayedPixelBuffer));
-    } @catch (id ex) {
-        PiPSub_Log(@"pipeline: copy exception: %@", ex);
-        return;
-    }
-    if (!raw) return;
-    size_t w = CVPixelBufferGetWidth(raw);
-    size_t h = CVPixelBufferGetHeight(raw);
-    CVPixelBufferRef dst = PiPSub_PipelineTransferTo420v(raw, w, h);
-    CVPixelBufferRelease(raw);
-    if (!dst) return;
-    CMVideoFormatDescriptionRef fd = NULL;
-    CMSampleBufferRef sb = NULL;
-    CMSampleBufferRef burned = NULL;
-    @try {
-        OSStatus fdStatus = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, dst, &fd);
-        if (fdStatus == noErr && fd) {
-            CMSampleTimingInfo timing;
-            timing.duration = CMTimeMake(1, 30);
-            timing.presentationTimeStamp = CMTimeMakeWithSeconds(mediaTime, 600);
-            timing.decodeTimeStamp = CMTimeMakeWithSeconds(mediaTime, 600);
-            OSStatus sbStatus = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, dst, true, NULL, NULL, fd, &timing, &sb);
-            if (sbStatus != noErr) sb = NULL;
-        }
-        if (sb) {
-            @try { burned = PiPSub_BurnCaption(sb); } @catch (id ex) { burned = NULL; }
-        }
-        // No caption text at this PTS (BurnCaption NULL) still enqueues
-        // the unburned frame, so PiP video keeps flowing through gaps.
-        CMSampleBufferRef toEnqueue = burned ? burned : sb;
-        if (toEnqueue) {
-            if (PiPSub_OwnLayer.readyForMoreMediaData) {
-                [PiPSub_OwnLayer enqueueSampleBuffer:toEnqueue];
-                PiPSub_LastEnqueuedPTS = mediaTime;
-                PiPSub_PipelineEnqueued++;
-            } else {
-                PiPSub_PipelineDropped++;
-            }
-        }
-    } @catch (id ex) {
-        PiPSub_Log(@"pipeline: tick exception: %@", ex);
-    }
-    if (burned) CFRelease(burned);
-    if (sb) CFRelease(sb);
-    if (fd) CFRelease(fd);
-    CVPixelBufferRelease(dst);
-    double tickMs = (CACurrentMediaTime() - tickStart) * 1000.0;
-    PiPSub_PipelineTickMsTotal += tickMs;
-    if (PiPSub_PipelineTicks <= 5 || PiPSub_PipelineTicks % 60 == 0) {
-        PiPSub_Log(@"pipeline: tick #%d enqueued=%d dropped=%d mediaTime=%.2f avgMs=%.2f layerStatus=%ld layerError=%@",
-                   PiPSub_PipelineTicks, PiPSub_PipelineEnqueued, PiPSub_PipelineDropped, mediaTime,
-                   PiPSub_PipelineTickMsTotal / (double)PiPSub_PipelineTicks,
-                   (long)PiPSub_OwnLayer.status, PiPSub_OwnLayer.error);
     }
 }
 static void PiPSub_ProbeDisplayedPixelBuffer(void) {
@@ -1552,39 +1407,12 @@ static id PiPSub_NewContentSource(id self, SEL _cmd) {
         PiPSub_Log(@"pipeline: legacy mode, keeping original content source");
         return result;
     }
-    // 0.1.21: from-birth source on the tweak's OWN fresh display layer.
-    // The live swap onto HAM's already-owned layer crashed PiP in
-    // 0.1.14/0.1.15, and the pre-start swap never fired because the host
-    // layer didn't exist yet — but our layer exists from tweak load, so
-    // the source MLPIPController asks for at setup can be built around
-    // it. The delegate is taken from MLPIPController's own source, so
-    // playback control stays exactly as YouTube built it.
-    if (result) {
-        @try {
-            PiPSub_EnsureOwnLayer();
-            id delegate = nil;
-            if ([result respondsToSelector:@selector(sampleBufferPlaybackDelegate)]) {
-                delegate = ((id (*)(id, SEL))objc_msgSend)(result, @selector(sampleBufferPlaybackDelegate));
-            }
-            if (PiPSub_OwnLayer && delegate) {
-                if (!PiPSub_OwnSource) {
-                    PiPSub_OwnSource = [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:PiPSub_OwnLayer playbackDelegate:(id<AVPictureInPictureSampleBufferPlaybackDelegate>)delegate];
-                    PiPSub_Log(@"pipeline: own content source built %p layer=%p delegate=%p %@",
-                               PiPSub_OwnSource, PiPSub_OwnLayer, delegate, NSStringFromClass([delegate class]));
-                }
-                if (PiPSub_OwnSource) {
-                    PiPSub_Log(@"pipeline: returning own content source (from-birth)");
-                    return PiPSub_OwnSource;
-                }
-            }
-            PiPSub_Log(@"overlay: newContentSource: own source unavailable (layer=%p delegate=%p), keeping original",
-                       PiPSub_OwnLayer, delegate);
-        } @catch (id ex) {
-            PiPSub_Log(@"pipeline: own source build exception: %@, keeping original", ex);
-        }
-    } else {
-        PiPSub_Log(@"overlay: newContentSource returned nil, keeping nil");
-    }
+    // 0.1.23 overlay-visibility test: ALWAYS keep MLPIPController's
+    // original source. The 0.1.21 from-birth source crashed at PiP
+    // start; this build answers the question that was never checked —
+    // does the PiP window composite the caption CATextLayer sitting on
+    // HAM's own layer? If yes, no source surgery is needed at all.
+    PiPSub_Log(@"overlay test: keeping original content source (0.1.23)");
     return result;
 }
 static void PiPSub_InstallOverlayHooks(void) {
@@ -1665,13 +1493,6 @@ static CMSampleBufferRef PiPSub_MaybeBurnSampleBuffer(CMSampleBufferRef sampleBu
         static NSTimeInterval lastOverlayUpdate = 0;
         CMTime overlayPts = CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer);
         double overlaySec = CMTIME_IS_VALID(overlayPts) ? CMTimeGetSeconds(overlayPts) : -1;
-        // 0.1.21: PTS clock for the no-encode pipeline — every renderer
-        // enqueue refreshes the media-time anchor (unthrottled; the
-        // overlay text update below stays throttled).
-        if (overlaySec >= 0) {
-            PiPSub_LastRendererPTS = overlaySec;
-            PiPSub_LastRendererHostTime = CACurrentMediaTime();
-        }
         NSTimeInterval overlayNow = [NSDate timeIntervalSinceReferenceDate];
         if (overlaySec >= 0 && overlayNow - lastOverlayUpdate >= 0.25) {
             lastOverlayUpdate = overlayNow;
