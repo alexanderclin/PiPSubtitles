@@ -1352,21 +1352,46 @@ static void PiPSub_ProbeDisplayedPixelBuffer(void) {
                             if (burned2 && dstFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && PiPSub_EncodeAttempts < 3) {
                                 PiPSub_EncodeAttempts++;
                                 if (!PiPSub_EncodeSession && !PiPSub_EncodeSessionFailed) {
+                                    // 0.1.20: step-logged setup + SOFTWARE encoder.
+                                    // 0.1.19 died inside this block with no log line;
+                                    // each step logs so the next crash names its call.
+                                    PiPSub_Log(@"pixel probe: encode setup begin (software encoder)");
+                                    CFMutableDictionaryRef encSpec = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                                    if (encSpec) {
+                                        CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
+                                        CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
+                                    }
                                     OSStatus cs = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)w, (int32_t)h, kCMVideoCodecType_H264,
-                                                                             NULL, NULL, NULL, PiPSub_EncodeCallback, NULL, &PiPSub_EncodeSession);
+                                                                             encSpec, NULL, NULL, PiPSub_EncodeCallback, NULL, &PiPSub_EncodeSession);
+                                    if (encSpec) CFRelease(encSpec);
+                                    PiPSub_Log(@"pixel probe: encode setup created status=%d session=%p", (int)cs, PiPSub_EncodeSession);
                                     if (cs == noErr && PiPSub_EncodeSession) {
-                                        VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-                                        VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+                                        OSStatus ps;
+                                        ps = VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+                                        PiPSub_Log(@"pixel probe: encode setup realtime status=%d", (int)ps);
+                                        ps = VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+                                        PiPSub_Log(@"pixel probe: encode setup profile status=%d", (int)ps);
                                         SInt32 br = 4000000;
                                         CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
-                                        if (brNum) { VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_AverageBitRate, brNum); CFRelease(brNum); }
+                                        ps = brNum ? VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_AverageBitRate, brNum) : -1;
+                                        if (brNum) CFRelease(brNum);
+                                        PiPSub_Log(@"pixel probe: encode setup bitrate status=%d", (int)ps);
                                         SInt32 kf = 60;
                                         CFNumberRef kfNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &kf);
-                                        if (kfNum) { VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, kfNum); CFRelease(kfNum); }
-                                        VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+                                        ps = kfNum ? VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, kfNum) : -1;
+                                        if (kfNum) CFRelease(kfNum);
+                                        PiPSub_Log(@"pixel probe: encode setup keyframe status=%d", (int)ps);
+                                        ps = VTSessionSetProperty(PiPSub_EncodeSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+                                        PiPSub_Log(@"pixel probe: encode setup noreorder status=%d", (int)ps);
                                         OSStatus prep = VTCompressionSessionPrepareToEncodeFrames(PiPSub_EncodeSession);
-                                        PiPSub_Log(@"pixel probe: encode session created status=%d prepare=%d", (int)cs, (int)prep);
+                                        PiPSub_Log(@"pixel probe: encode setup prepare status=%d", (int)prep);
+                                        if (prep != noErr) {
+                                            VTCompressionSessionInvalidate(PiPSub_EncodeSession);
+                                            PiPSub_EncodeSession = NULL;
+                                            PiPSub_EncodeSessionFailed = YES;
+                                        }
                                     } else {
+                                        PiPSub_EncodeSession = NULL;
                                         PiPSub_EncodeSessionFailed = YES;
                                         PiPSub_Log(@"pixel probe: encode session create failed status=%d", (int)cs);
                                     }
