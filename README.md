@@ -16,6 +16,7 @@ Open **YouTube Settings → General** and tap **PiP Subtitles** at the bottom. I
 
 - **PiP captions** starts enabled and follows the CC track you select in the player.
 - **Subtitle size** defaults to 100%, matched to the text size relative to the video in the YouTube player. Choose 75%, 90%, 100%, 115%, or 130%. Changes apply to the current PiP window and are saved for future videos.
+- **Alignment** defaults to **Center**, which centers each line separately. Choose **Left** to start both lines at the same edge within a centered caption block.
 - **Background opacity** adjusts the shading behind each line from 0% (transparent) to 100% (opaque). The default is 61%. Changes apply to the current PiP window and are saved for future videos.
 - **Diagnostic logging** starts off. Enable it to write new events to `Documents/PiPSubtitles-log.txt` and the device console.
 

@@ -54,6 +54,14 @@ static UITableViewCell *PiPSubOpacityCell(void) {
     return cell;
 }
 
+typedef NS_ENUM(NSInteger, PiPSubSettingsSection) {
+    PiPSubSettingsToggles,
+    PiPSubSettingsSize,
+    PiPSubSettingsAlignment,
+    PiPSubSettingsOpacity,
+    PiPSubSettingsSectionCount,
+};
+
 @interface PiPSubSettingsController : UITableViewController
 @end
 
@@ -64,17 +72,18 @@ static UITableViewCell *PiPSubOpacityCell(void) {
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    return PiPSubSettingsSectionCount;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 2;
-    return section == 1 ? PiPSubSizeChoices().count : 1;
+    if (section == PiPSubSettingsOpacity) return 1;
+    return section == PiPSubSettingsSize ? PiPSubSizeChoices().count : 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 1) return @"Subtitle size";
-    return section == 2 ? @"Background opacity" : nil;
+    if (section == PiPSubSettingsSize) return @"Subtitle size";
+    if (section == PiPSubSettingsAlignment) return @"Alignment";
+    return section == PiPSubSettingsOpacity ? @"Background opacity" : nil;
 }
 
 - (void)togglePreference:(UISwitch *)sender {
@@ -82,7 +91,7 @@ static UITableViewCell *PiPSubOpacityCell(void) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) {
+    if (indexPath.section == PiPSubSettingsToggles) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"toggle"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"toggle"];
@@ -104,23 +113,37 @@ static UITableViewCell *PiPSubOpacityCell(void) {
         return cell;
     }
 
-    if (indexPath.section == 2) return PiPSubOpacityCell();
+    if (indexPath.section == PiPSubSettingsOpacity) return PiPSubOpacityCell();
 
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"size"];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"size"];
-    NSInteger percent = PiPSubSizeChoices()[indexPath.row].integerValue;
-    cell.textLabel.text = percent == 100 ? @"100% (Default)" : [NSString stringWithFormat:@"%ld%%", (long)percent];
-    cell.accessoryType = percent == PiPSubSizePercent(NSUserDefaults.standardUserDefaults) ?
-        UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"choice"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"choice"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    BOOL selected;
+    if (indexPath.section == PiPSubSettingsAlignment) {
+        PiPCaptionAlignment alignment = indexPath.row == 0 ? PiPCaptionAlignmentLeft : PiPCaptionAlignmentCenter;
+        cell.textLabel.text = alignment == PiPCaptionAlignmentLeft ? @"Left" : @"Center";
+        selected = alignment == PiPSubAlignment(defaults);
+    } else {
+        NSInteger percent = PiPSubSizeChoices()[indexPath.row].integerValue;
+        cell.textLabel.text = percent == 100 ? @"100% (Default)" : [NSString stringWithFormat:@"%ld%%", (long)percent];
+        selected = percent == PiPSubSizePercent(defaults);
+    }
+    cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
     return cell;
 }
 
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    return indexPath.section == 1 ? indexPath : nil;
+    return indexPath.section == PiPSubSettingsSize || indexPath.section == PiPSubSettingsAlignment ? indexPath : nil;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    PiPSubSavePreference(PiPSubSizeKey, PiPSubSizeChoices()[indexPath.row]);
+    if (indexPath.section == PiPSubSettingsAlignment) {
+        PiPCaptionAlignment alignment = indexPath.row == 0 ? PiPCaptionAlignmentLeft : PiPCaptionAlignmentCenter;
+        PiPSubSavePreference(PiPSubAlignmentKey, @(alignment));
+    } else {
+        PiPSubSavePreference(PiPSubSizeKey, PiPSubSizeChoices()[indexPath.row]);
+    }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [tableView reloadSections:[NSIndexSet indexSetWithIndex:indexPath.section] withRowAnimation:UITableViewRowAnimationNone];
 }

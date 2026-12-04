@@ -1,5 +1,4 @@
 #import "PiPCaptionPainter.h"
-#import "Header.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -31,24 +30,52 @@ static size_t InkWidth(NSData *rgba, size_t width, size_t rows) {
     return left <= right ? right - left + 1 : 0;
 }
 
+static NSRange BackingBoundsAtRow(NSData *rgba, size_t width, size_t row) {
+    const uint8_t *pixels = rgba.bytes;
+    size_t left = width, right = 0;
+    for (size_t x = 0; x < width; x++) {
+        if (!pixels[(row * width + x) * 4 + 3]) continue;
+        left = MIN(left, x);
+        right = MAX(right, x);
+    }
+    return NSMakeRange(left, left <= right ? right - left + 1 : 0);
+}
+
+static void TestCaptionAlignment(PiPCaptionPainter *painter) {
+    const size_t width = 640, height = 360;
+    NSArray *caption = @[@">> Buddy,\nbuddy, the system is [ __ ] Do you know"];
+    NSData *centered = StripPixels(painter, caption, width, height);
+    size_t rows = centered.length / (width * 4);
+    NSRange centeredTop = BackingBoundsAtRow(centered, width, rows / 4);
+    NSRange centeredBottom = BackingBoundsAtRow(centered, width, rows * 3 / 4);
+    Require(centeredTop.length > 0 && centeredTop.location > centeredBottom.location + 10,
+        @"Center alignment must place the shorter line closer to the center");
+
+    painter.alignment = PiPCaptionAlignmentLeft;
+    NSData *leftAligned = StripPixels(painter, caption, width, height);
+    NSRange leftTop = BackingBoundsAtRow(leftAligned, width, rows / 4);
+    NSRange leftBottom = BackingBoundsAtRow(leftAligned, width, rows * 3 / 4);
+    Require(leftTop.location == leftBottom.location && NSEqualRanges(centeredBottom, leftBottom),
+        @"Left alignment must share a left edge and keep the block centered");
+    Require(abs((int)centeredTop.length - (int)leftTop.length) <= 1 && leftTop.length < leftBottom.length,
+        @"Each background must still fit its own line");
+
+    painter.alignment = PiPCaptionAlignmentCenter;
+    Require([centered isEqual:StripPixels(painter, caption, width, height)],
+        @"Switching back to Center must redraw an already visible caption");
+}
+
 static void TestCaptionBackground(PiPCaptionPainter *painter) {
     const size_t width = 640, height = 360;
     NSArray *caption = @[@"The longer first line\nShort"];
     NSData *normal = StripPixels(painter, caption, width, height);
-    const uint8_t *pixels = normal.bytes;
     size_t rows = normal.length / (width * 4);
     size_t backingWidths[2] = {0};
     for (size_t row = 0; row < 2; row++) {
-        size_t y = rows * (2 * row + 1) / 4;
-        size_t left = width, right = 0;
-        for (size_t x = 0; x < width; x++) {
-            if (!pixels[(y * width + x) * 4 + 3]) continue;
-            left = MIN(left, x);
-            right = MAX(right, x);
-        }
-        Require(left < right && abs((int)(left + right) - (int)width) <= 4,
+        NSRange bounds = BackingBoundsAtRow(normal, width, rows * (2 * row + 1) / 4);
+        Require(bounds.length > 0 && abs((int)(2 * bounds.location + bounds.length - 1) - (int)width) <= 4,
             @"Each line's backing must be centered on its own text");
-        backingWidths[row] = right - left + 1;
+        backingWidths[row] = bounds.length;
     }
     Require(backingWidths[0] > backingWidths[1] * 2, @"The shorter line's backing must stop earlier");
 
@@ -174,6 +201,7 @@ int main(void) {
         NSString *helix = @"is from Helix Sleep, sponsor of this video, and\nmaker of all the mattresses we have in the house.";
         TestCaptionSize(painter, helix);
         TestCaptionBackground(painter);
+        TestCaptionAlignment(painter);
         NSString *simmer = @"This brand says on the bag they need to simmer\nfor half an hour — that seems long? Time";
         for (NSArray<NSNumber *> *size in @[@[@1216, @684], @[@640, @360], @[@320, @180], @[@320, @568]]) {
             size_t w = size[0].unsignedIntegerValue, h = size[1].unsignedIntegerValue;

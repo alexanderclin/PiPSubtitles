@@ -111,6 +111,10 @@ int main(void) {
         [prefs setInteger:100 forKey:PiPSubOpacityKey];
         if (PiPSubOpacityPercent(prefs) != 100) return 1;
         [prefs setInteger:0 forKey:PiPSubOpacityKey];
+        if (PiPSubAlignment(prefs) != PiPCaptionAlignmentCenter) return 1;
+        [prefs setObject:@"invalid" forKey:PiPSubAlignmentKey];
+        if (PiPSubAlignment(prefs) != PiPCaptionAlignmentCenter) return 1;
+        [prefs setInteger:PiPCaptionAlignmentLeft forKey:PiPSubAlignmentKey];
         [prefs setInteger:115 forKey:PiPSubSizeKey];
         [prefs setBool:NO forKey:PiPSubtitlesKey];
         [prefs setBool:YES forKey:PiPSubLoggingKey];
@@ -118,6 +122,7 @@ int main(void) {
         PiPSubRegisterDefaults(reopened);
         if ([reopened boolForKey:PiPSubtitlesKey] || ![reopened boolForKey:PiPSubLoggingKey]) return 1;
         if (PiPSubSizePercent(reopened) != 115 || PiPSubOpacityPercent(reopened) != 0) return 1;
+        if (PiPSubAlignment(reopened) != PiPCaptionAlignmentLeft) return 1;
         Expect([rolling captionsAtTime:13.90], nil);
         Expect([rolling captionsAtTime:14.0], @[@"A new line"]);
         [reopened removePersistentDomainForName:suite];

@@ -71,6 +71,7 @@ static void PiPSubLog(NSString *message) {
 static BOOL PiPSubCaptionsEnabled;
 static CGFloat PiPSubTextScale;
 static CGFloat PiPSubBackgroundOpacity;
+static PiPCaptionAlignment PiPSubCaptionAlignment;
 
 static id PiPSubValue(id object, NSString *key) {
     @try {
@@ -544,6 +545,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     _painter = [PiPCaptionPainter new];
     _painter.textScale = PiPSubTextScale;
     _painter.backgroundOpacity = PiPSubBackgroundOpacity;
+    _painter.alignment = PiPSubCaptionAlignment;
     self.videoView = [[PiPSubVideoView alloc] initWithFrame:anchor.frame];
     self.videoView.userInteractionEnabled = NO;
     self.videoView.accessibilityElementsHidden = YES;
@@ -888,6 +890,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 - (void)invalidateCaptionFrame {
     _painter.textScale = PiPSubTextScale;
     _painter.backgroundOpacity = PiPSubBackgroundOpacity;
+    _painter.alignment = PiPSubCaptionAlignment;
     _redrawCaption = YES;
 }
 
@@ -1193,6 +1196,7 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     _stripPainter = [PiPCaptionPainter new];
     _stripPainter.textScale = PiPSubTextScale;
     _stripPainter.backgroundOpacity = PiPSubBackgroundOpacity;
+    _stripPainter.alignment = PiPSubCaptionAlignment;
     _startDeadline = CACurrentMediaTime() + 6;
     __weak PiPNativeCaptionSession *weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
@@ -1212,6 +1216,7 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
 - (void)invalidateCaptionFrame {
     _stripPainter.textScale = PiPSubTextScale;
     _stripPainter.backgroundOpacity = PiPSubBackgroundOpacity;
+    _stripPainter.alignment = PiPSubCaptionAlignment;
     _hostBounds = CGRectNull;
 }
 
@@ -1664,22 +1669,26 @@ static void PiPSubStockStopped(AVPictureInPictureController *stock) {
     PiPSubCaptionsEnabled = [defaults boolForKey:PiPSubtitlesKey];
     PiPSubTextScale = PiPSubSizePercent(defaults) / 100.0;
     PiPSubBackgroundOpacity = PiPSubOpacityPercent(defaults) / 100.0;
-    PiPSubLog(@"=== launch === loaded (0.2.13, per-line backgrounds and opacity)");
+    PiPSubCaptionAlignment = PiPSubAlignment(defaults);
+    PiPSubLog(@"=== launch === loaded (0.2.14, adjustable subtitle alignment)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter addObserverForName:PiPSubPreferencesChanged object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if ([PiPSubLoggingKey isEqual:note.object]) {
-                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.13)");
+                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.14)");
                 return;
             }
             BOOL enabled = [defaults boolForKey:PiPSubtitlesKey];
             CGFloat scale = PiPSubSizePercent(defaults) / 100.0;
             CGFloat opacity = PiPSubOpacityPercent(defaults) / 100.0;
-            if (enabled == PiPSubCaptionsEnabled && scale == PiPSubTextScale && opacity == PiPSubBackgroundOpacity) return;
+            PiPCaptionAlignment alignment = PiPSubAlignment(defaults);
+            if (enabled == PiPSubCaptionsEnabled && scale == PiPSubTextScale &&
+                opacity == PiPSubBackgroundOpacity && alignment == PiPSubCaptionAlignment) return;
             PiPSubTextScale = scale;
             PiPSubBackgroundOpacity = opacity;
+            PiPSubCaptionAlignment = alignment;
             PiPSubCaptionsEnabled = enabled;
             [PiPSubCurrentSession invalidateCaptionFrame];
             [PiPSubNativeSession invalidateCaptionFrame];

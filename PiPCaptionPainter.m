@@ -1,5 +1,4 @@
 #import "PiPCaptionPainter.h"
-#import "Header.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -110,6 +109,12 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     _overlay = nil;
 }
 
+- (void)setAlignment:(PiPCaptionAlignment)alignment {
+    if (_alignment == alignment) return;
+    _alignment = alignment;
+    _overlay = nil;
+}
+
 - (void)dealloc {
     if (_pool) CVPixelBufferPoolRelease(_pool);
     if (_transferSession) CFRelease(_transferSession);
@@ -189,16 +194,20 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     if (!context) return;
     CGContextScaleCTM(context, scale, scale);
     CGFloat center = width / (2 * scale);
+    CGFloat lineOrigins[2];
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        CGFloat alignmentWidth = _alignment == PiPCaptionAlignmentLeft ? textWidth : lineWidths[i];
+        lineOrigins[i] = floor(center - alignmentWidth / 2);
+    }
     if (_backgroundOpacity > 0) {
         CGMutablePathRef backing = CGPathCreateMutable();
         for (NSUInteger i = 0; i < lines.count; i++) {
             if (lineWidths[i] <= 0) continue;
-            CGFloat textX = floor(center - lineWidths[i] / 2);
             CGFloat rowBottom = padY + (lines.count - 1 - i) * lineHeight;
             // Overlap adjoining edges slightly and fill once to avoid a darker seam.
             CGFloat lowerPad = i == lines.count - 1 ? padY : 1;
             CGFloat upperPad = i == 0 ? padY : 1;
-            CGRect box = CGRectMake(textX - padX, rowBottom - lowerPad,
+            CGRect box = CGRectMake(lineOrigins[i] - padX, rowBottom - lowerPad,
                                     lineWidths[i] + 2 * padX, lineHeight + lowerPad + upperPad);
             CGFloat radius = MAX(2, fontSize * 0.10);
             CGPathAddRoundedRect(backing, NULL, box, radius, radius);
@@ -211,9 +220,8 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     CGContextSetRGBFillColor(context, 1, 1, 1, 1);
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     for (NSUInteger i = 0; i < lines.count; i++) {
-        CGFloat textX = floor(center - lineWidths[i] / 2);
         CGFloat baseline = padY + descent + (lines.count - 1 - i) * lineHeight;
-        CGContextSetTextPosition(context, textX, baseline);
+        CGContextSetTextPosition(context, lineOrigins[i], baseline);
         CTLineDraw((__bridge CTLineRef)lines[i], context);
     }
     CGContextRelease(context);

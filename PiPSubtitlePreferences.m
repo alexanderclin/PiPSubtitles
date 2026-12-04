@@ -17,7 +17,13 @@ NSInteger PiPSubOpacityPercent(NSUserDefaults *defaults) {
     return (NSInteger)percent;
 }
 
+PiPCaptionAlignment PiPSubAlignment(NSUserDefaults *defaults) {
+    id saved = [defaults objectForKey:PiPSubAlignmentKey];
+    return [@(PiPCaptionAlignmentLeft) isEqual:saved] ? PiPCaptionAlignmentLeft : PiPCaptionAlignmentCenter;
+}
+
 void PiPSubRegisterDefaults(NSUserDefaults *defaults) {
     [defaults registerDefaults:@{PiPSubtitlesKey: @YES, PiPSubLoggingKey: @NO, PiPSubSizeKey: @100,
-                                 PiPSubOpacityKey: @(PiPSubDefaultOpacityPercent)}];
+                                 PiPSubOpacityKey: @(PiPSubDefaultOpacityPercent),
+                                 PiPSubAlignmentKey: @(PiPCaptionAlignmentCenter)}];
 }
