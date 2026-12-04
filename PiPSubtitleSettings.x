@@ -2,10 +2,56 @@
 #import <objc/runtime.h>
 #import <YouTubeHeader/YTSettingsViewController.h>
 #import "Header.h"
+#include <math.h>
 
 static void PiPSubSavePreference(NSString *key, NSNumber *value) {
     [NSUserDefaults.standardUserDefaults setObject:value forKey:key];
     [NSNotificationCenter.defaultCenter postNotificationName:PiPSubPreferencesChanged object:key];
+}
+
+static UITableViewCell *PiPSubOpacityCell(void) {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UISlider *slider = [UISlider new];
+    slider.minimumValue = 0;
+    slider.maximumValue = 100;
+    slider.value = PiPSubOpacityPercent(NSUserDefaults.standardUserDefaults);
+    slider.accessibilityLabel = @"Background opacity";
+    UILabel *value = [UILabel new];
+    value.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightRegular];
+    value.textColor = UIColor.secondaryLabelColor;
+    value.textAlignment = NSTextAlignmentNatural;
+    [value setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    value.isAccessibilityElement = NO;
+    value.text = [NSString stringWithFormat:@"%ld%%", (long)slider.value];
+    slider.accessibilityValue = value.text;
+
+    __weak UISlider *weakSlider = slider;
+    [slider addAction:[UIAction actionWithHandler:^(UIAction *action) {
+        UISlider *control = weakSlider;
+        NSInteger percent = lroundf(control.value);
+        value.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
+        control.accessibilityValue = value.text;
+        if (percent != PiPSubOpacityPercent(NSUserDefaults.standardUserDefaults)) {
+            PiPSubSavePreference(PiPSubOpacityKey, @(percent));
+        }
+    }] forControlEvents:UIControlEventValueChanged];
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[slider, value]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 12;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:row];
+    UILayoutGuide *margins = cell.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
+        [row.topAnchor constraintEqualToAnchor:margins.topAnchor],
+        [row.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor],
+        [value.widthAnchor constraintGreaterThanOrEqualToConstant:48],
+    ]];
+    return cell;
 }
 
 @interface PiPSubSettingsController : UITableViewController
@@ -18,15 +64,17 @@ static void PiPSubSavePreference(NSString *key, NSNumber *value) {
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 3;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 2 : PiPSubSizeChoices().count;
+    if (section == 0) return 2;
+    return section == 1 ? PiPSubSizeChoices().count : 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 1 ? @"Subtitle size" : nil;
+    if (section == 1) return @"Subtitle size";
+    return section == 2 ? @"Background opacity" : nil;
 }
 
 - (void)togglePreference:(UISwitch *)sender {
@@ -55,6 +103,8 @@ static void PiPSubSavePreference(NSString *key, NSNumber *value) {
         toggle.on = [NSUserDefaults.standardUserDefaults boolForKey:key];
         return cell;
     }
+
+    if (indexPath.section == 2) return PiPSubOpacityCell();
 
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"size"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"size"];

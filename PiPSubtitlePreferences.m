@@ -9,6 +9,15 @@ NSInteger PiPSubSizePercent(NSUserDefaults *defaults) {
     return [saved isKindOfClass:NSNumber.class] && [PiPSubSizeChoices() containsObject:saved] ? [saved integerValue] : 100;
 }
 
+NSInteger PiPSubOpacityPercent(NSUserDefaults *defaults) {
+    id saved = [defaults objectForKey:PiPSubOpacityKey];
+    if (![saved isKindOfClass:NSNumber.class]) return PiPSubDefaultOpacityPercent;
+    double percent = [saved doubleValue];
+    if (!(percent >= 0 && percent <= 100) || percent != (NSInteger)percent) return PiPSubDefaultOpacityPercent;
+    return (NSInteger)percent;
+}
+
 void PiPSubRegisterDefaults(NSUserDefaults *defaults) {
-    [defaults registerDefaults:@{PiPSubtitlesKey: @YES, PiPSubLoggingKey: @NO, PiPSubSizeKey: @100}];
+    [defaults registerDefaults:@{PiPSubtitlesKey: @YES, PiPSubLoggingKey: @NO, PiPSubSizeKey: @100,
+                                 PiPSubOpacityKey: @(PiPSubDefaultOpacityPercent)}];
 }

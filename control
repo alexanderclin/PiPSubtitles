@@ -1,7 +1,7 @@
 Package: com.alexanderclin.pipsubtitles
 Name: PiPSubtitles
 Depends: mobilesubstrate, firmware (>= 15.0)
-Version: 0.2.12
+Version: 0.2.13
 Architecture: iphoneos-arm
 Description: Show YouTube captions in a Picture-in-Picture window. Uses YouPiP to initiate PiP.
 Maintainer: Alexander Lin

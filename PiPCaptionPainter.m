@@ -1,4 +1,5 @@
 #import "PiPCaptionPainter.h"
+#import "Header.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -90,13 +91,22 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
 
 - (instancetype)init {
     self = [super init];
-    if (self) _textScale = 1;
+    if (self) {
+        _textScale = 1;
+        _backgroundOpacity = PiPSubDefaultOpacityPercent / 100.0;
+    }
     return self;
 }
 
 - (void)setTextScale:(CGFloat)scale {
     if (_textScale == scale) return;
     _textScale = scale;
+    _overlay = nil;
+}
+
+- (void)setBackgroundOpacity:(CGFloat)opacity {
+    if (_backgroundOpacity == opacity) return;
+    _backgroundOpacity = opacity;
     _overlay = nil;
 }
 
@@ -154,11 +164,13 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     CGFloat padX = ceil(fontSize * 0.42);
     CGFloat padY = ceil(fontSize * 0.19);
     NSArray *lines = TwoLineWindow(captions, attributes, layoutWidth * 0.54 - 2 * padX, layoutWidth * 0.90 - 2 * padX);
+    CGFloat lineWidths[2] = {0};
     CGFloat textWidth = 0;
-    for (id value in lines) {
-        CTLineRef line = (__bridge CTLineRef)value;
-        CGFloat measured = CTLineGetTypographicBounds(line, NULL, NULL, NULL) - CTLineGetTrailingWhitespaceWidth(line);
-        textWidth = MAX(textWidth, ceil(measured));
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        CTLineRef line = (__bridge CTLineRef)lines[i];
+        CGFloat advance = CTLineGetTypographicBounds(line, NULL, NULL, NULL) - CTLineGetTrailingWhitespaceWidth(line);
+        lineWidths[i] = ceil(advance);
+        textWidth = MAX(textWidth, lineWidths[i]);
     }
     if (!textWidth) return;
 
@@ -176,17 +188,30 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     CGColorSpaceRelease(colors);
     if (!context) return;
     CGContextScaleCTM(context, scale, scale);
-    CGFloat textX = floor((width / scale - textWidth) / 2);
-    CGRect box = CGRectMake(textX - padX, 0, boxWidth, boxHeight);
-    CGFloat radius = MAX(2, fontSize * 0.10);
-    CGPathRef background = CGPathCreateWithRoundedRect(box, radius, radius, NULL);
-    CGContextSetRGBFillColor(context, 0, 0, 0, 0.61);
-    CGContextAddPath(context, background);
-    CGContextFillPath(context);
-    CGPathRelease(background);
+    CGFloat center = width / (2 * scale);
+    if (_backgroundOpacity > 0) {
+        CGMutablePathRef backing = CGPathCreateMutable();
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            if (lineWidths[i] <= 0) continue;
+            CGFloat textX = floor(center - lineWidths[i] / 2);
+            CGFloat rowBottom = padY + (lines.count - 1 - i) * lineHeight;
+            // Overlap adjoining edges slightly and fill once to avoid a darker seam.
+            CGFloat lowerPad = i == lines.count - 1 ? padY : 1;
+            CGFloat upperPad = i == 0 ? padY : 1;
+            CGRect box = CGRectMake(textX - padX, rowBottom - lowerPad,
+                                    lineWidths[i] + 2 * padX, lineHeight + lowerPad + upperPad);
+            CGFloat radius = MAX(2, fontSize * 0.10);
+            CGPathAddRoundedRect(backing, NULL, box, radius, radius);
+        }
+        CGContextSetRGBFillColor(context, 0, 0, 0, _backgroundOpacity);
+        CGContextAddPath(context, backing);
+        CGContextFillPath(context);
+        CGPathRelease(backing);
+    }
     CGContextSetRGBFillColor(context, 1, 1, 1, 1);
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     for (NSUInteger i = 0; i < lines.count; i++) {
+        CGFloat textX = floor(center - lineWidths[i] / 2);
         CGFloat baseline = padY + descent + (lines.count - 1 - i) * lineHeight;
         CGContextSetTextPosition(context, textX, baseline);
         CTLineDraw((__bridge CTLineRef)lines[i], context);

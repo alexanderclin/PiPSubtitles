@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface PiPCaptionPainter : NSObject
 @property (nonatomic) CGFloat textScale;
+@property (nonatomic) CGFloat backgroundOpacity;
 - (nullable CGImageRef)copyCaptionStrip:(nullable NSArray<NSString *> *)captions
                              videoWidth:(size_t)width height:(size_t)height
                               pixelRect:(CGRect *)rect CF_RETURNS_RETAINED;

@@ -1,4 +1,5 @@
 #import "PiPCaptionPainter.h"
+#import "Header.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -28,6 +29,50 @@ static size_t InkWidth(NSData *rgba, size_t width, size_t rows) {
         }
     }
     return left <= right ? right - left + 1 : 0;
+}
+
+static void TestCaptionBackground(PiPCaptionPainter *painter) {
+    const size_t width = 640, height = 360;
+    NSArray *caption = @[@"The longer first line\nShort"];
+    NSData *normal = StripPixels(painter, caption, width, height);
+    const uint8_t *pixels = normal.bytes;
+    size_t rows = normal.length / (width * 4);
+    size_t backingWidths[2] = {0};
+    for (size_t row = 0; row < 2; row++) {
+        size_t y = rows * (2 * row + 1) / 4;
+        size_t left = width, right = 0;
+        for (size_t x = 0; x < width; x++) {
+            if (!pixels[(y * width + x) * 4 + 3]) continue;
+            left = MIN(left, x);
+            right = MAX(right, x);
+        }
+        Require(left < right && abs((int)(left + right) - (int)width) <= 4,
+            @"Each line's backing must be centered on its own text");
+        backingWidths[row] = right - left + 1;
+    }
+    Require(backingWidths[0] > backingWidths[1] * 2, @"The shorter line's backing must stop earlier");
+
+    NSUInteger inkWidth = InkWidth(normal, width, rows);
+    for (NSNumber *setting in @[@0, @0.25, @1]) {
+        painter.backgroundOpacity = setting.doubleValue;
+        NSData *image = StripPixels(painter, caption, width, height);
+        Require(image.length == normal.length && InkWidth(image, width, rows) == inkWidth,
+            @"Changing opacity must keep the text at the same size");
+        const uint8_t *rgba = image.bytes;
+        unsigned backingAlpha = 0;
+        for (size_t i = 0; i < image.length; i += 4) {
+            unsigned alpha = rgba[i + 3];
+            if (rgba[i] == 0) backingAlpha = MAX(backingAlpha, alpha);
+            if (setting.doubleValue == 0) {
+                Require(rgba[i] == alpha, @"At zero opacity, every visible pixel must come from the white text");
+            }
+        }
+        Require(abs((int)backingAlpha - (int)lround(setting.doubleValue * 255)) <= 1,
+            @"The backing must reflect the chosen opacity without a darker overlap");
+    }
+    painter.backgroundOpacity = PiPSubDefaultOpacityPercent / 100.0;
+    Require([normal isEqual:StripPixels(painter, caption, width, height)],
+        @"Resetting opacity must redraw an already visible caption");
 }
 
 static void TestCaptionSize(PiPCaptionPainter *painter, NSString *helix) {
@@ -83,7 +128,6 @@ int main(void) {
         const uint8_t *output = CVPixelBufferGetBaseAddress(painted);
         stride = CVPixelBufferGetBytesPerRow(painted);
         size_t left = width, right = 0, top = height, bottom = 0;
-        size_t firstLineX = width, secondLineX = width, firstLineY = height;
         for (size_t y = 0; y < height; y++) {
             for (size_t x = 0; x < width; x++) {
                 uint8_t color = output[y * stride + x * 4];
@@ -93,18 +137,11 @@ int main(void) {
                     top = MIN(top, y);
                     bottom = MAX(bottom, y);
                 }
-                if (color > 190) {
-                    firstLineY = MIN(firstLineY, y);
-                    if (y < firstLineY + 17) firstLineX = MIN(firstLineX, x);
-                    else secondLineX = MIN(secondLineX, x);
-                }
             }
         }
         Require(right > left && right - left < width / 3, @"The background should fit a short two-line caption");
         Require(abs((int)(left + right) - (int)width) <= 4, @"The caption block should be centered");
         Require(top > height * 3 / 4 && bottom < height - 10, @"The block should sit near the bottom of the picture");
-        Require(firstLineX < width && secondLineX < width && abs((int)firstLineX - (int)secondLineX) < 7,
-            @"The text lines should share a left edge");
 
         // Native PiP displays only this transparent strip over the original video.
         CGRect rect;
@@ -136,6 +173,7 @@ int main(void) {
 
         NSString *helix = @"is from Helix Sleep, sponsor of this video, and\nmaker of all the mattresses we have in the house.";
         TestCaptionSize(painter, helix);
+        TestCaptionBackground(painter);
         NSString *simmer = @"This brand says on the bag they need to simmer\nfor half an hour — that seems long? Time";
         for (NSArray<NSNumber *> *size in @[@[@1216, @684], @[@640, @360], @[@320, @180], @[@320, @568]]) {
             size_t w = size[0].unsignedIntegerValue, h = size[1].unsignedIntegerValue;

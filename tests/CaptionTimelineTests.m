@@ -103,13 +103,21 @@ int main(void) {
             [prefs setObject:invalid forKey:PiPSubSizeKey];
             if (PiPSubSizePercent(prefs) != 100) return 1;
         }
+        if (PiPSubOpacityPercent(prefs) != PiPSubDefaultOpacityPercent) return 1;
+        for (id invalid in @[@(-1), @101, @55.5, @"bad"]) {
+            [prefs setObject:invalid forKey:PiPSubOpacityKey];
+            if (PiPSubOpacityPercent(prefs) != PiPSubDefaultOpacityPercent) return 1;
+        }
+        [prefs setInteger:100 forKey:PiPSubOpacityKey];
+        if (PiPSubOpacityPercent(prefs) != 100) return 1;
+        [prefs setInteger:0 forKey:PiPSubOpacityKey];
         [prefs setInteger:115 forKey:PiPSubSizeKey];
         [prefs setBool:NO forKey:PiPSubtitlesKey];
         [prefs setBool:YES forKey:PiPSubLoggingKey];
         NSUserDefaults *reopened = [[NSUserDefaults alloc] initWithSuiteName:suite];
         PiPSubRegisterDefaults(reopened);
         if ([reopened boolForKey:PiPSubtitlesKey] || ![reopened boolForKey:PiPSubLoggingKey]) return 1;
-        if (PiPSubSizePercent(reopened) != 115) return 1;
+        if (PiPSubSizePercent(reopened) != 115 || PiPSubOpacityPercent(reopened) != 0) return 1;
         Expect([rolling captionsAtTime:13.90], nil);
         Expect([rolling captionsAtTime:14.0], @[@"A new line"]);
         [reopened removePersistentDomainForName:suite];
