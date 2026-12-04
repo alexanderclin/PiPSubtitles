@@ -88,6 +88,18 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     size_t _stripTop;
 }
 
+- (instancetype)init {
+    self = [super init];
+    if (self) _textScale = 1;
+    return self;
+}
+
+- (void)setTextScale:(CGFloat)scale {
+    if (_textScale == scale) return;
+    _textScale = scale;
+    _overlay = nil;
+}
+
 - (void)dealloc {
     if (_pool) CVPixelBufferPoolRelease(_pool);
     if (_transferSession) CFRelease(_transferSession);
@@ -124,7 +136,9 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     _overlayHeight = height;
     if (width < 32 || height < 16) return;
 
-    CGFloat fontSize = MAX(9, MIN(height * 0.046, width * 0.11));
+    // Helix Sleep first line: 597/1216 of the PiP picture vs 820/1280 inline.
+    // Normalizing to the video changes the 4.6% height baseline to 6%.
+    CGFloat fontSize = MIN(height * 0.060, width * 0.144) * _textScale;
     CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
     if (!font) return;
     CGFloat lineHeight = ceil(CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font));

@@ -69,6 +69,7 @@ static void PiPSubLog(NSString *message) {
 
 // Updated on the main queue, where both PiP presentation paths select their captions.
 static BOOL PiPSubCaptionsEnabled;
+static CGFloat PiPSubTextScale;
 
 static id PiPSubValue(id object, NSString *key) {
     @try {
@@ -540,6 +541,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         return @"Could not create the PiP playback clock";
     }
     _painter = [PiPCaptionPainter new];
+    _painter.textScale = PiPSubTextScale;
     self.videoView = [[PiPSubVideoView alloc] initWithFrame:anchor.frame];
     self.videoView.userInteractionEnabled = NO;
     self.videoView.accessibilityElementsHidden = YES;
@@ -882,6 +884,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (void)invalidateCaptionFrame {
+    _painter.textScale = PiPSubTextScale;
     _redrawCaption = YES;
 }
 
@@ -1185,6 +1188,7 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     _strip.isAccessibilityElement = NO;
     _strip.opaque = NO;
     _stripPainter = [PiPCaptionPainter new];
+    _stripPainter.textScale = PiPSubTextScale;
     _startDeadline = CACurrentMediaTime() + 6;
     __weak PiPNativeCaptionSession *weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
@@ -1199,6 +1203,11 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     self.timer = nil;
     [_strip removeFromSuperview];
     if (PiPSubNativeSession == self) PiPSubNativeSession = nil;
+}
+
+- (void)invalidateCaptionFrame {
+    _stripPainter.textScale = PiPSubTextScale;
+    _hostBounds = CGRectNull;
 }
 
 - (UIView *)presentationHost {
@@ -1648,20 +1657,24 @@ static void PiPSubStockStopped(AVPictureInPictureController *stock) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     PiPSubRegisterDefaults(defaults);
     PiPSubCaptionsEnabled = [defaults boolForKey:PiPSubtitlesKey];
-    PiPSubLog(@"=== launch === loaded (0.2.11, two-line captions and automatic timing)");
+    PiPSubTextScale = PiPSubSizePercent(defaults) / 100.0;
+    PiPSubLog(@"=== launch === loaded (0.2.12, adjustable subtitle size)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter addObserverForName:PiPSubPreferencesChanged object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if ([PiPSubLoggingKey isEqual:note.object]) {
-                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.11)");
+                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.12)");
                 return;
             }
             BOOL enabled = [defaults boolForKey:PiPSubtitlesKey];
-            if (enabled == PiPSubCaptionsEnabled) return;
+            CGFloat scale = PiPSubSizePercent(defaults) / 100.0;
+            if (enabled == PiPSubCaptionsEnabled && scale == PiPSubTextScale) return;
+            PiPSubTextScale = scale;
             PiPSubCaptionsEnabled = enabled;
             [PiPSubCurrentSession invalidateCaptionFrame];
+            [PiPSubNativeSession invalidateCaptionFrame];
             AVPictureInPictureController *stock = PiPSubLastStockStart ?: PiPSubLatestStockController;
             if (enabled && stock.pictureInPictureActive && !PiPSubNativeSession) PiPSubPrepareNativeCaptions(stock);
             [PiPSubNativeSession tick];

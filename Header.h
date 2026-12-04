@@ -5,8 +5,11 @@
 
 #define PiPSubtitlesKey @"PiPSubtitlesKey"
 #define PiPSubLoggingKey @"PiPSubtitles.Logging"
+#define PiPSubSizeKey @"PiPSubtitles.SizePercent"
 #define PiPSubPreferencesChanged @"PiPSubtitles.PreferencesChanged"
 
+NSArray<NSNumber *> *PiPSubSizeChoices(void);
+NSInteger PiPSubSizePercent(NSUserDefaults *defaults);
 void PiPSubRegisterDefaults(NSUserDefaults *defaults);
 
 #endif

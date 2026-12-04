@@ -1,4 +1,5 @@
 #import "PiPCaptionPainter.h"
+#include <math.h>
 #include <stdlib.h>
 
 static void Require(BOOL condition, NSString *message) {
@@ -14,6 +15,45 @@ static NSData *StripPixels(PiPCaptionPainter *painter, NSArray<NSString *> *capt
     NSData *pixels = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(strip)));
     CGImageRelease(strip);
     return pixels;
+}
+
+static size_t InkWidth(NSData *rgba, size_t width, size_t rows) {
+    const uint8_t *pixels = rgba.bytes;
+    size_t left = width, right = 0;
+    for (size_t y = 0; y < rows; y++) {
+        for (size_t x = 0; x < width; x++) {
+            if (pixels[(y * width + x) * 4] < 205) continue;
+            left = MIN(left, x);
+            right = MAX(right, x);
+        }
+    }
+    return left <= right ? right - left + 1 : 0;
+}
+
+static void TestCaptionSize(PiPCaptionPainter *painter, NSString *helix) {
+    for (NSArray<NSNumber *> *size in @[@[@1216, @684], @[@640, @360], @[@320, @180]]) {
+        size_t w = size[0].unsignedIntegerValue, h = size[1].unsignedIntegerValue;
+        NSData *pixels = StripPixels(painter, @[helix], w, h);
+        size_t firstLineWidth = InkWidth(pixels, w, pixels.length / (8 * w));
+        // In the inline reference this line covers 820 pixels of a 1280-pixel picture.
+        double expected = w * 820.0 / 1280.0;
+        NSLog(@"Helix first line in %zu x %zu: measured %zu, reference %.1f", w, h, firstLineWidth, expected);
+        Require(fabs(firstLineWidth - expected) < expected * 0.035 + 2, @"Default should match inline text relative to the video");
+    }
+
+    NSArray *caption = @[@"Helix Sleep"];
+    size_t width = 640, height = 360;
+    NSData *standard = StripPixels(painter, caption, width, height);
+    size_t reference = InkWidth(standard, width, standard.length / (4 * width));
+    for (NSNumber *size in @[@0.75, @0.90, @1.15, @1.30]) {
+        painter.textScale = size.doubleValue;
+        NSData *scaled = StripPixels(painter, caption, width, height);
+        size_t actual = InkWidth(scaled, width, scaled.length / (4 * width));
+        Require(fabs(actual - reference * size.doubleValue) < 4,
+            @"Changing size must redraw the same visible cue at the selected scale");
+    }
+    painter.textScale = 1;
+    Require([standard isEqual:StripPixels(painter, caption, width, height)], @"Resetting to 100% must restore the same pixels");
 }
 
 int main(void) {
@@ -95,6 +135,7 @@ int main(void) {
         CVPixelBufferRelease(painted);
 
         NSString *helix = @"is from Helix Sleep, sponsor of this video, and\nmaker of all the mattresses we have in the house.";
+        TestCaptionSize(painter, helix);
         NSString *simmer = @"This brand says on the bag they need to simmer\nfor half an hour — that seems long? Time";
         for (NSArray<NSNumber *> *size in @[@[@1216, @684], @[@640, @360], @[@320, @180], @[@320, @568]]) {
             size_t w = size[0].unsignedIntegerValue, h = size[1].unsignedIntegerValue;

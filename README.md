@@ -12,9 +12,10 @@ PiPSubtitles uses YouTube's original PiP controller on systems exposing the nati
 
 ## PiP subtitle settings
 
-Open **YouTube Settings → PiP Subtitles**. In YTKACE, use YouTube's settings screen. Changes are saved for the app.
+Open **YouTube Settings → General** and tap **PiP Subtitles** at the bottom. In YTKACE, use YouTube's settings screen. Changes are saved for the app.
 
 - **PiP captions** starts enabled and follows the CC track you select in the player.
+- **Subtitle size** defaults to 100%, matched to the text size relative to the video in the YouTube player. Choose 75%, 90%, 100%, 115%, or 130%. Changes apply to the current PiP window and are saved for future videos.
 - **Diagnostic logging** starts off. Enable it to write new events to `Documents/PiPSubtitles-log.txt` and the device console.
 
 ## Automatic PiP and playback controls

@@ -94,11 +94,22 @@ int main(void) {
         NSUserDefaults *prefs = [[NSUserDefaults alloc] initWithSuiteName:suite];
         PiPSubRegisterDefaults(prefs);
         if (![prefs boolForKey:PiPSubtitlesKey] || [prefs boolForKey:PiPSubLoggingKey]) return 1;
+        if (PiPSubSizePercent(prefs) != 100) return 1;
+        for (NSNumber *size in PiPSubSizeChoices()) {
+            [prefs setObject:size forKey:PiPSubSizeKey];
+            if (PiPSubSizePercent(prefs) != size.integerValue) return 1;
+        }
+        for (id invalid in @[@0, @(-10), @1000, @"bad"]) {
+            [prefs setObject:invalid forKey:PiPSubSizeKey];
+            if (PiPSubSizePercent(prefs) != 100) return 1;
+        }
+        [prefs setInteger:115 forKey:PiPSubSizeKey];
         [prefs setBool:NO forKey:PiPSubtitlesKey];
         [prefs setBool:YES forKey:PiPSubLoggingKey];
         NSUserDefaults *reopened = [[NSUserDefaults alloc] initWithSuiteName:suite];
         PiPSubRegisterDefaults(reopened);
         if ([reopened boolForKey:PiPSubtitlesKey] || ![reopened boolForKey:PiPSubLoggingKey]) return 1;
+        if (PiPSubSizePercent(reopened) != 115) return 1;
         Expect([rolling captionsAtTime:13.90], nil);
         Expect([rolling captionsAtTime:14.0], @[@"A new line"]);
         [reopened removePersistentDomainForName:suite];
