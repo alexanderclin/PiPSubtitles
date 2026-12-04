@@ -136,9 +136,12 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     _overlayHeight = height;
     if (width < 32 || height < 16) return;
 
-    // Helix Sleep first line: 597/1216 of the PiP picture vs 820/1280 inline.
-    // Normalizing to the video changes the 4.6% height baseline to 6%.
-    CGFloat fontSize = MIN(height * 0.060, width * 0.144) * _textScale;
+    // Measure at one reference size so optical sizing and rounded glyph advances do
+    // not make the line wider relative to the video in smaller windows. At 1216x684
+    // the Helix Sleep line should span 779 pixels, matching 820/1280 in YouTube.
+    CGFloat fontSize = 41.4;
+    CGFloat requestedScale = MIN(height / 684.0, width / 285.0) * _textScale;
+    CGFloat layoutWidth = width / requestedScale;
     CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
     if (!font) return;
     CGFloat lineHeight = ceil(CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font));
@@ -150,7 +153,7 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     CFRelease(font);
     CGFloat padX = ceil(fontSize * 0.42);
     CGFloat padY = ceil(fontSize * 0.19);
-    NSArray *lines = TwoLineWindow(captions, attributes, width * 0.54 - 2 * padX, width * 0.90 - 2 * padX);
+    NSArray *lines = TwoLineWindow(captions, attributes, layoutWidth * 0.54 - 2 * padX, layoutWidth * 0.90 - 2 * padX);
     CGFloat textWidth = 0;
     for (id value in lines) {
         CTLineRef line = (__bridge CTLineRef)value;
@@ -163,7 +166,7 @@ static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attri
     size_t availableHeight = (height - bottomMargin) & ~(size_t)1;
     CGFloat boxHeight = lines.count * lineHeight + 2 * padY;
     CGFloat boxWidth = textWidth + 2 * padX;
-    CGFloat scale = MIN(1, MIN(availableHeight / boxHeight, width * 0.90 / boxWidth));
+    CGFloat scale = MIN(requestedScale, MIN(availableHeight / boxHeight, width * 0.90 / boxWidth));
     _stripHeight = MIN(availableHeight, ((size_t)ceil(boxHeight * scale) + 1) & ~(size_t)1);
     _stripTop = (height - bottomMargin - _stripHeight) & ~(size_t)1;
     NSMutableData *pixels = [NSMutableData dataWithLength:width * _stripHeight * 4];
