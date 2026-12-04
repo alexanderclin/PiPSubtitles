@@ -7,9 +7,9 @@ static void Require(BOOL condition, NSString *message) {
     exit(1);
 }
 
-static NSData *StripPixels(PiPCaptionPainter *painter, NSString *text, size_t width, size_t height) {
+static NSData *StripPixels(PiPCaptionPainter *painter, NSArray<NSString *> *captions, size_t width, size_t height) {
     CGRect rect;
-    CGImageRef strip = [painter copyCaptionStrip:text videoWidth:width height:height pixelRect:&rect];
+    CGImageRef strip = [painter copyCaptionStrip:captions videoWidth:width height:height pixelRect:&rect];
     Require(strip && CGRectContainsRect(CGRectMake(0, 0, width, height), rect), @"Caption must fit inside the picture");
     NSData *pixels = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(strip)));
     CGImageRelease(strip);
@@ -36,7 +36,7 @@ int main(void) {
         CVPixelBufferUnlockBaseAddress(source, 0);
 
         PiPCaptionPainter *painter = [PiPCaptionPainter new];
-        CVPixelBufferRef painted = [painter copyFrame:source caption:@"longer words\nhi"];
+        CVPixelBufferRef painted = [painter copyFrame:source captions:@[@"longer words\nhi"]];
         Require(painted != NULL, @"The painter returned no frame");
         Require(CVPixelBufferLockBaseAddress(painted, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
             @"Cannot inspect the painted frame");
@@ -68,7 +68,7 @@ int main(void) {
 
         // Native PiP displays only this transparent strip over the original video.
         CGRect rect;
-        CGImageRef strip = [painter copyCaptionStrip:@"longer words\nhi" videoWidth:width height:height pixelRect:&rect];
+        CGImageRef strip = [painter copyCaptionStrip:@[@"longer words\nhi"] videoWidth:width height:height pixelRect:&rect];
         Require(strip && CGImageGetWidth(strip) == width && rect.size.height == CGImageGetHeight(strip),
             @"The native caption image must match its destination");
         CFDataRef stripData = CGDataProviderCopyData(CGImageGetDataProvider(strip));
@@ -85,7 +85,7 @@ int main(void) {
         }
         CFRelease(stripData);
         CGImageRelease(strip);
-        CGImageRef resized = [painter copyCaptionStrip:@"longer words\nhi" videoWidth:width / 2 height:height / 2 pixelRect:&rect];
+        CGImageRef resized = [painter copyCaptionStrip:@[@"longer words\nhi"] videoWidth:width / 2 height:height / 2 pixelRect:&rect];
         Require(resized && CGImageGetWidth(resized) == width / 2 && CGRectGetMaxY(rect) <= height / 2,
             @"Resizing PiP while a cue is visible must resize its overlay");
         CGImageRelease(resized);
@@ -99,19 +99,36 @@ int main(void) {
         for (NSArray<NSNumber *> *size in @[@[@1216, @684], @[@640, @360], @[@320, @180], @[@320, @568]]) {
             size_t w = size[0].unsignedIntegerValue, h = size[1].unsignedIntegerValue;
             // Identical prefixes must produce different pixels when the formerly hidden suffix changes.
-            NSData *original = StripPixels(painter, helix, w, h);
-            Require(![original isEqual:StripPixels(painter, [helix stringByReplacingOccurrencesOfString:@"house."
-                withString:@"hotel."], w, h)], @"Final letters of house were clipped");
-            original = StripPixels(painter, simmer, w, h);
-            Require(![original isEqual:StripPixels(painter, [simmer stringByReplacingOccurrencesOfString:@"Time"
-                withString:@"Done"], w, h)], @"The second authored line was lost after wrapping the first");
-            original = StripPixels(painter, [simmer stringByAppendingString:@"\nOne more speaker"], w, h);
-            Require(![original isEqual:StripPixels(painter, [simmer stringByAppendingString:@"\nOne more sentence"], w, h)],
-                @"Additional caption lines should remain visible");
+            NSData *original = StripPixels(painter, @[helix], w, h);
+            Require(![original isEqual:StripPixels(painter, @[[helix stringByReplacingOccurrencesOfString:@"house."
+                withString:@"hotel."]], w, h)], @"Final letters of house were clipped");
+            original = StripPixels(painter, @[simmer], w, h);
+            Require(![original isEqual:StripPixels(painter, @[[simmer stringByReplacingOccurrencesOfString:@"Time"
+                withString:@"Done"]], w, h)], @"The second authored line was lost after wrapping the first");
+            NSString *old = @">> The video with the where his mouth was\nlike being open, right? Ready to";
+            NSString *current = @">> ready for him to, you know, to go crazy.\nWho knows it, bro?";
+            NSData *twoRows = StripPixels(painter, @[@"Reference\nTwo rows"], w, h);
+            NSData *speaker = StripPixels(painter, @[current], w, h);
+            Require([StripPixels(painter, @[old, current], w, h) isEqual:speaker],
+                @"An older speaker must roll out when the new speaker fills both rows");
+            Require(speaker.length <= twoRows.length, @"The active speaker must fit two rendered rows");
+            Require([StripPixels(painter, @[old, @"Now"], w, h) isEqual:
+                StripPixels(painter, @[@"like being open, right? Ready to", @"Now"], w, h)],
+                @"A spare row can show only the tail of the older speaker");
+            Require([StripPixels(painter, @[@"Before", @"Now"], w, h) isEqual:
+                StripPixels(painter, @[@"Before\nNow"], w, h)], @"Two short cues should share the window");
+
+            NSString *dense = [simmer stringByAppendingString:@"\nOne more speaker"];
+            NSData *fitted = StripPixels(painter, @[dense], w, h);
+            Require(fitted.length <= twoRows.length, @"Even a dense individual cue must fit two rendered rows");
+            Require(![fitted isEqual:StripPixels(painter, @[[dense stringByReplacingOccurrencesOfString:@"This"
+                withString:@"That"]], w, h)], @"The beginning of a dense cue must remain visible");
+            Require(![fitted isEqual:StripPixels(painter, @[[dense stringByReplacingOccurrencesOfString:@"speaker"
+                withString:@"sentence"]], w, h)], @"The end of a dense cue must remain visible");
         }
 
-        CVPixelBufferRef narrow = [painter copyFrame:source caption:
-            @"Ground and with 32 HP left takes a few health packs"];
+        CVPixelBufferRef narrow = [painter copyFrame:source captions:
+            @[@"Ground and with 32 HP left takes a few health packs"]];
         Require(narrow != NULL, @"The painter returned no wrapped frame");
         Require(CVPixelBufferLockBaseAddress(narrow, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
             @"Cannot inspect the wrapped frame");
@@ -127,7 +144,7 @@ int main(void) {
         CVPixelBufferUnlockBaseAddress(narrow, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(narrow);
 
-        CVPixelBufferRef unpainted = [painter copyFrame:source caption:nil];
+        CVPixelBufferRef unpainted = [painter copyFrame:source captions:nil];
         Require(unpainted == source, @"Caption gaps should reuse the original video frame");
         CVPixelBufferRelease(unpainted);
         CVPixelBufferRelease(source);

@@ -69,7 +69,6 @@ static void PiPSubLog(NSString *message) {
 
 // Updated on the main queue, where both PiP presentation paths select their captions.
 static BOOL PiPSubCaptionsEnabled;
-static NSTimeInterval PiPSubCaptionAdjustment;
 
 static id PiPSubValue(id object, NSString *key) {
     @try {
@@ -77,6 +76,20 @@ static id PiPSubValue(id object, NSString *key) {
     } @catch (NSException *exception) {
         return nil;
     }
+}
+
+static NSString *PiPSubCaptionText(MLCaption *caption) {
+    if (![caption respondsToSelector:@selector(segments)]) return nil;
+    NSMutableString *text = [NSMutableString string];
+    for (MLCaptionSegment *segment in caption.segments) {
+        if ([segment respondsToSelector:@selector(text)] && segment.text.length) [text appendString:segment.text];
+    }
+    return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static PiPCaptionCue *PiPSubTimedCue(MLCaption *caption, NSString *text) {
+    if (![caption respondsToSelector:@selector(startTime)] || ![caption respondsToSelector:@selector(endTime)]) return nil;
+    return [[PiPCaptionCue alloc] initWithStart:caption.startTime end:caption.endTime text:text];
 }
 
 static YTPlayerViewController *PiPSubPlayerForResponder(UIResponder *responder) {
@@ -238,8 +251,8 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 - (BOOL)hasCaptionTrack;
 - (double)playerTime;
 - (double)mediaTime;
-- (NSString *)captionAtMediaTime:(double)mediaTime;
-- (NSString *)captionAtPresentationTime:(double)time;
+- (NSArray<NSString *> *)captionsAtMediaTime:(double)mediaTime;
+- (NSArray<NSString *> *)captionsAtPresentationTime:(double)time;
 - (NSString *)prepare;
 - (void)tick;
 - (void)stop;
@@ -333,18 +346,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     NSMutableArray<PiPCaptionCue *> *cues = [NSMutableArray array];
     [tree enumerateAllIntervalsWithBlock:^(YTInterval *interval) {
         MLCaption *caption = (MLCaption *)interval;
-        if (![caption respondsToSelector:@selector(segments)] ||
-            ![caption respondsToSelector:@selector(startTime)] ||
-            ![caption respondsToSelector:@selector(endTime)]) return;
-        NSMutableString *text = [NSMutableString string];
-        for (MLCaptionSegment *segment in caption.segments) {
-            if ([segment respondsToSelector:@selector(text)] && segment.text.length) {
-                [text appendString:segment.text];
-            }
-        }
-        PiPCaptionCue *cue = [[PiPCaptionCue alloc] initWithStart:caption.startTime
-                                                            end:caption.endTime
-                                                           text:text];
+        PiPCaptionCue *cue = PiPSubTimedCue(caption, PiPSubCaptionText(caption));
         if (cue) [cues addObject:cue];
     }];
     _timeline = [[PiPCaptionTimeline alloc] initWithCues:cues];
@@ -367,14 +369,14 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     return NULL;
 }
 
-- (BOOL)renderFrameAtTime:(double)mediaTime caption:(NSString *)caption {
+- (BOOL)renderFrameAtTime:(double)mediaTime captions:(NSArray<NSString *> *)captions {
     double frameTime = NAN;
     CVPixelBufferRef frame = [_feed copyFrameAtTime:mediaTime presentationTime:&frameTime];
     BOOL independent = frame != NULL;
     BOOL reused = !frame && _redrawCaption && _lastFrame && fabs(mediaTime - _lastFrameMediaTime) < 0.4;
     if (reused) {
         frame = CVPixelBufferRetain(_lastFrame);
-        caption = [self captionAtMediaTime:_lastFrameMediaTime];
+        captions = [self captionsAtMediaTime:_lastFrameMediaTime];
     }
     if (!frame) {
         if (_loggedIndependentFrame && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return NO;
@@ -389,7 +391,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         CVPixelBufferRelease(frame);
         return NO;
     }
-    if (independent) caption = [self captionAtMediaTime:frameTime];
+    if (independent) captions = [self captionsAtMediaTime:frameTime];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     id<AVQueuedSampleBufferRendering> renderer = self.videoView.displayLayer;
@@ -398,7 +400,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         CVPixelBufferRelease(frame);
         return NO;
     }
-    CVPixelBufferRef displayBuffer = [_painter copyFrame:frame caption:caption];
+    CVPixelBufferRef displayBuffer = [_painter copyFrame:frame captions:captions];
     if (!displayBuffer) {
         CVPixelBufferRelease(frame);
         return NO;
@@ -442,7 +444,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         }
         _lastFrameAt = CACurrentMediaTime();
         _lastFrameMediaTime = mediaTime;
-        if (caption.length && !_loggedCaption) {
+        if (captions.count && !_loggedCaption) {
             _loggedCaption = YES;
             PiPSubLog(@"First caption drawn into the video");
         }
@@ -724,7 +726,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     return mediaTime;
 }
 
-- (NSString *)visibleCaptionText {
+- (NSArray<NSString *> *)visibleCaptions {
     id visible = PiPSubValue(self.captionController, @"_visibleCaptions");
     if (![visible isKindOfClass:NSSet.class]) return nil;
     NSArray<MLCaption *> *captions = [[visible allObjects] sortedArrayUsingComparator:^NSComparisonResult(MLCaption *a, MLCaption *b) {
@@ -733,15 +735,24 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         return [@(first) compare:@(second)];
     }];
     NSMutableArray<NSString *> *pieces = [NSMutableArray array];
+    NSMutableArray<PiPCaptionCue *> *cues = [NSMutableArray array];
+    double newestStart = -INFINITY;
     for (MLCaption *caption in captions) {
-        if (![caption respondsToSelector:@selector(segments)]) continue;
-        NSMutableString *text = [NSMutableString string];
-        for (MLCaptionSegment *segment in caption.segments) {
-            if ([segment respondsToSelector:@selector(text)] && segment.text.length) [text appendString:segment.text];
+        NSString *text = PiPSubCaptionText(caption);
+        if (!text.length) continue;
+        [pieces addObject:text];
+        PiPCaptionCue *cue = PiPSubTimedCue(caption, text);
+        if (cue) {
+            [cues addObject:cue];
+            newestStart = MAX(newestStart, cue.start);
         }
-        if (text.length) [pieces addObject:text];
     }
-    return pieces.count ? [pieces componentsJoinedByString:@" "] : nil;
+    // The visible set supplies the active intervals when the playhead is unavailable.
+    // Apply the same word grouping as the timed track.
+    if (cues.count && cues.count == pieces.count) {
+        return [[[PiPCaptionTimeline alloc] initWithCues:cues] captionsAtTime:newestStart];
+    }
+    return pieces.count ? pieces : nil;
 }
 
 - (void)tick {
@@ -794,7 +805,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         [self refreshCaptions];
         _nextCaptionRefresh = now + 0.25;
     }
-    NSString *text = [self captionAtMediaTime:mediaTime];
+    NSArray<NSString *> *captions = [self captionsAtMediaTime:mediaTime];
     [self updatePlaybackClockAtTime:mediaTime];
     if (self.automatic && !self.requestedStart && !self.active) {
         AVPictureInPictureController *stock = self.stockController;
@@ -805,7 +816,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
             return;
         }
         if (now >= _nextStandbyFrame) {
-            [self renderFrameAtTime:mediaTime caption:text];
+            [self renderFrameAtTime:mediaTime captions:captions];
             [self createControllerAfterPreroll];
             _nextStandbyFrame = now + 1.0 / 6.0;
         }
@@ -820,7 +831,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
         }
         return;
     }
-    [self renderFrameAtTime:mediaTime caption:text];
+    [self renderFrameAtTime:mediaTime captions:captions];
     [self createControllerAfterPreroll];
     if (!self.requestedStart && !_announcedVisibleSource) {
         // Give Core Animation a run-loop turn after putting the source above the original.
@@ -860,14 +871,14 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     for (PiPSubStopCompletion completion in completions) completion();
 }
 
-- (NSString *)captionAtMediaTime:(double)mediaTime {
+- (NSArray<NSString *> *)captionsAtMediaTime:(double)mediaTime {
     // The separate player composites then enqueues this frame for display.
-    return [self captionAtPresentationTime:mediaTime + 0.12];
+    return [self captionsAtPresentationTime:mediaTime + 0.12];
 }
 
-- (NSString *)captionAtPresentationTime:(double)time {
+- (NSArray<NSString *> *)captionsAtPresentationTime:(double)time {
     if (!PiPSubCaptionsEnabled || self.player.isPlayingAd) return nil;
-    return isfinite(time) ? [_timeline textForVideoFrameAtTime:time adjustment:PiPSubCaptionAdjustment] : [self visibleCaptionText];
+    return isfinite(time) ? [_timeline captionsAtTime:time] : [self visibleCaptions];
 }
 
 - (void)invalidateCaptionFrame {
@@ -1155,7 +1166,7 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     CFTimeInterval _nextClockDiagnostic;
     UIImageView *_strip;
     PiPCaptionPainter *_stripPainter;
-    NSString *_displayedCaption;
+    NSArray<NSString *> *_displayedCaptions;
     CGRect _hostBounds;
     CGFloat _hostScale;
     CFTimeInterval _startDeadline;
@@ -1274,16 +1285,16 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     } else if (host.subviews.lastObject != _strip) {
         [host bringSubviewToFront:_strip];
     }
-    NSString *caption = [self captionAtPresentationTime:position];
+    NSArray<NSString *> *captions = [self captionsAtPresentationTime:position];
     CGRect bounds = host.bounds;
     CGFloat scale = MIN(host.window.screen.scale, 2048.0 / MAX(bounds.size.width, bounds.size.height));
     if (!moved && _hostScale == scale && CGRectEqualToRect(_hostBounds, bounds) &&
-        (_displayedCaption == caption || [_displayedCaption isEqualToString:caption])) return;
+        (_displayedCaptions == captions || [_displayedCaptions isEqualToArray:captions])) return;
     _hostBounds = bounds;
     _hostScale = scale;
-    _displayedCaption = [caption copy];
+    _displayedCaptions = [captions copy];
     CGRect rect = CGRectZero;
-    CGImageRef image = [_stripPainter copyCaptionStrip:caption videoWidth:lround(bounds.size.width * scale)
+    CGImageRef image = [_stripPainter copyCaptionStrip:captions videoWidth:lround(bounds.size.width * scale)
         height:lround(bounds.size.height * scale) pixelRect:&rect];
     _strip.image = image ? [UIImage imageWithCGImage:image scale:scale orientation:UIImageOrientationUp] : nil;
     if (image) {
@@ -1637,22 +1648,19 @@ static void PiPSubStockStopped(AVPictureInPictureController *stock) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     PiPSubRegisterDefaults(defaults);
     PiPSubCaptionsEnabled = [defaults boolForKey:PiPSubtitlesKey];
-    PiPSubCaptionAdjustment = PiPSubTimingAdjustment(defaults);
-    PiPSubLog(@"=== launch === loaded (0.2.10, full captions and renderer timing)");
+    PiPSubLog(@"=== launch === loaded (0.2.11, two-line captions and automatic timing)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter addObserverForName:PiPSubPreferencesChanged object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if ([PiPSubLoggingKey isEqual:note.object]) {
-                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.10)");
+                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.11)");
                 return;
             }
             BOOL enabled = [defaults boolForKey:PiPSubtitlesKey];
-            NSTimeInterval adjustment = PiPSubTimingAdjustment(defaults);
-            if (enabled == PiPSubCaptionsEnabled && adjustment == PiPSubCaptionAdjustment) return;
+            if (enabled == PiPSubCaptionsEnabled) return;
             PiPSubCaptionsEnabled = enabled;
-            PiPSubCaptionAdjustment = adjustment;
             [PiPSubCurrentSession invalidateCaptionFrame];
             AVPictureInPictureController *stock = PiPSubLastStockStart ?: PiPSubLatestStockController;
             if (enabled && stock.pictureInPictureActive && !PiPSubNativeSession) PiPSubPrepareNativeCaptions(stock);

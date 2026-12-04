@@ -12,8 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PiPCaptionTimeline : NSObject
 @property (nonatomic, readonly) BOOL hasCues;
 - (instancetype)initWithCues:(NSArray<PiPCaptionCue *> *)cues;
-- (nullable NSString *)textAtTime:(double)time;
-- (nullable NSString *)textForVideoFrameAtTime:(double)time adjustment:(NSTimeInterval)adjustment;
+- (nullable NSArray<NSString *> *)captionsAtTime:(double)time;
 @end
 
 NS_ASSUME_NONNULL_END

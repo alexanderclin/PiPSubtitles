@@ -8,7 +8,7 @@ PiPSubtitles is a standalone dylib for YouTube with YouPiP, including apps run t
 2. In LiveContainer, import the matching `pipsubtitles.dylib` into YouTube's app-specific tweak folder. Replace any earlier copy of PiPSubtitles in that folder and use a single copy of YouPiP.
 3. Open a captioned video, turn on **CC**, and wait for a caption to appear. Tap YouPiP's in-player button. To test swiping Home with the button enabled, also turn on **Unrestricted PiP Activation** in YouPiP.
 
-PiPSubtitles uses YouTube's original PiP controller on systems exposing the native PiP presentation view. YouTube and AVKit handle video, audio, play, pause, and ±10 directly. In 0.2.10, captions keep a compact width when they fit and use more width or lines when needed to display the whole cue, including authored line breaks. The overlay follows the video renderer's clock once it agrees with YouTube's media timeline. If that clock is unavailable, the overlay estimates progress between recent player updates for up to one observed update interval.
+PiPSubtitles uses YouTube's original PiP controller on systems exposing the native PiP presentation view. YouTube and AVKit handle video, audio, play, pause, and ±10 directly. PiP shows up to two lines. The newest cue takes priority and can use the full caption width. An earlier overlapping cue can fill a spare row. Long individual cues reflow and scale to keep all their words visible. The overlay follows the video renderer's clock once it agrees with YouTube's media timeline. If that clock is unavailable, the overlay estimates progress between recent player updates for up to one observed update interval.
 
 ## PiP subtitle settings
 
@@ -16,7 +16,6 @@ Open **YouTube Settings → PiP Subtitles**. In YTKACE, use YouTube's settings s
 
 - **PiP captions** starts enabled and follows the CC track you select in the player.
 - **Diagnostic logging** starts off. Enable it to write new events to `Documents/PiPSubtitles-log.txt` and the device console.
-- **Custom timing** applies your saved **Caption offset**. Leave it off for automatic synchronization. For a consistent offset, enter 0–5000 milliseconds and choose **Show earlier** or **Show later**. Turning it off remembers your value for next time.
 
 ## Automatic PiP and playback controls
 

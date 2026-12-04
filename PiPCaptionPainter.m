@@ -17,17 +17,59 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
     return (premultiplied + original * (255 - alpha) + 127) / 255;
 }
 
-// A bounded pass can request a wider layout. Only a complete set of lines is drawn.
-static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat width, NSUInteger limit) {
+// A nil result means the text would exceed this row budget at the requested width.
+static NSArray *CaptionLines(NSAttributedString *text, CGFloat width, NSUInteger limit) {
+    CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
     NSMutableArray *lines = [NSMutableArray array];
     for (NSUInteger index = 0; index < text.length;) {
-        if (lines.count == limit) return nil;
+        if (lines.count == limit) {
+            lines = nil;
+            break;
+        }
         CFIndex count = CTTypesetterSuggestLineBreak(typesetter, index, width);
         if (!count) count = CTTypesetterSuggestClusterBreak(typesetter, index, width);
-        if (!count) count = [text rangeOfComposedCharacterSequenceAtIndex:index].length;
+        if (!count) count = [text.string rangeOfComposedCharacterSequenceAtIndex:index].length;
         CTLineRef line = CTTypesetterCreateLine(typesetter, CFRangeMake(index, count));
         [lines addObject:CFBridgingRelease(line)];
         index += count;
+    }
+    CFRelease(typesetter);
+    return lines;
+}
+
+static NSArray *TwoLineWindow(NSArray<NSString *> *captions, NSDictionary *attributes,
+                              CGFloat compactWidth, CGFloat wideWidth) {
+    NSString *newest = captions.lastObject;
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:newest attributes:attributes];
+    NSArray *lines = CaptionLines(text, compactWidth, 2) ?: CaptionLines(text, wideWidth, 2);
+    if (!lines) {
+        // One dense cue owns this entire time interval. Reflow its full text into two
+        // rows and let the painter scale them to fit, keeping the cue's original timing.
+        NSString *flat = [[newest componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+                          componentsJoinedByString:@" "];
+        text = [[NSAttributedString alloc] initWithString:flat attributes:attributes];
+        CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+        CTLineRef full = CTTypesetterCreateLine(typesetter, CFRangeMake(0, text.length));
+        CGFloat half = CTLineGetTypographicBounds(full, NULL, NULL, NULL) / 2;
+        CFIndex split = CTTypesetterSuggestLineBreak(typesetter, 0, MAX(wideWidth, ceil(half)));
+        if (split > 0 && split < (CFIndex)text.length) {
+            CTLineRef first = CTTypesetterCreateLine(typesetter, CFRangeMake(0, split));
+            CTLineRef second = CTTypesetterCreateLine(typesetter, CFRangeMake(split, text.length - split));
+            lines = @[CFBridgingRelease(first), CFBridgingRelease(second)];
+        } else {
+            lines = @[(__bridge id)full];
+        }
+        CFRelease(full);
+        CFRelease(typesetter);
+        return lines;
+    }
+    if (lines.count == 1 && captions.count > 1) {
+        // An overlapping cue can supply context only while the newest cue has a spare row.
+        NSString *previous = captions[captions.count - 2];
+        NSString *tail = [previous componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet].lastObject;
+        NSAttributedString *older = [[NSAttributedString alloc] initWithString:tail attributes:attributes];
+        NSArray *wrapped = CaptionLines(older, wideWidth, NSUIntegerMax);
+        if (wrapped.lastObject) return @[wrapped.lastObject, lines.firstObject];
     }
     return lines;
 }
@@ -38,7 +80,7 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
     size_t _width;
     size_t _height;
     OSType _format;
-    NSString *_overlayText;
+    NSArray<NSString *> *_overlayCaptions;
     NSData *_overlay;
     size_t _overlayWidth;
     size_t _overlayHeight;
@@ -69,15 +111,15 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
                                    &_pool) == kCVReturnSuccess;
 }
 
-- (void)prepareOverlayForCaption:(NSString *)caption width:(size_t)width height:(size_t)height {
-    if (!caption.length) {
+- (void)prepareOverlayForCaptions:(NSArray<NSString *> *)captions width:(size_t)width height:(size_t)height {
+    if (!captions.count) {
         _overlay = nil;
-        _overlayText = nil;
+        _overlayCaptions = nil;
         return;
     }
-    if (_overlay && _overlayWidth == width && _overlayHeight == height && [_overlayText isEqualToString:caption]) return;
+    if (_overlay && _overlayWidth == width && _overlayHeight == height && [_overlayCaptions isEqualToArray:captions]) return;
     _overlay = nil;
-    _overlayText = [caption copy];
+    _overlayCaptions = [captions copy];
     _overlayWidth = width;
     _overlayHeight = height;
     if (width < 32 || height < 16) return;
@@ -91,14 +133,10 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES,
     };
-    NSAttributedString *text = [[NSAttributedString alloc] initWithString:caption attributes:attributes];
     CFRelease(font);
-    CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
     CGFloat padX = ceil(fontSize * 0.42);
     CGFloat padY = ceil(fontSize * 0.19);
-    NSArray *lines = CaptionLines(typesetter, caption, width * 0.54 - 2 * padX, 2);
-    if (!lines) lines = CaptionLines(typesetter, caption, width * 0.90 - 2 * padX, NSUIntegerMax);
-    CFRelease(typesetter);
+    NSArray *lines = TwoLineWindow(captions, attributes, width * 0.54 - 2 * padX, width * 0.90 - 2 * padX);
     CGFloat textWidth = 0;
     for (id value in lines) {
         CTLineRef line = (__bridge CTLineRef)value;
@@ -111,7 +149,7 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
     size_t availableHeight = (height - bottomMargin) & ~(size_t)1;
     CGFloat boxHeight = lines.count * lineHeight + 2 * padY;
     CGFloat boxWidth = textWidth + 2 * padX;
-    CGFloat scale = MIN(1, MIN(availableHeight / boxHeight, width / boxWidth));
+    CGFloat scale = MIN(1, MIN(availableHeight / boxHeight, width * 0.90 / boxWidth));
     _stripHeight = MIN(availableHeight, ((size_t)ceil(boxHeight * scale) + 1) & ~(size_t)1);
     _stripTop = (height - bottomMargin - _stripHeight) & ~(size_t)1;
     NSMutableData *pixels = [NSMutableData dataWithLength:width * _stripHeight * 4];
@@ -140,10 +178,10 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
     _overlay = pixels;
 }
 
-- (CGImageRef)copyCaptionStrip:(NSString *)caption videoWidth:(size_t)width height:(size_t)height
+- (CGImageRef)copyCaptionStrip:(NSArray<NSString *> *)captions videoWidth:(size_t)width height:(size_t)height
                      pixelRect:(CGRect *)rect {
     *rect = CGRectZero;
-    [self prepareOverlayForCaption:caption width:width height:height];
+    [self prepareOverlayForCaptions:captions width:width height:height];
     if (!_overlay) return NULL;
     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)_overlay);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
@@ -203,11 +241,11 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
     }
 }
 
-- (CVPixelBufferRef)copyFrame:(CVPixelBufferRef)frame caption:(NSString *)caption {
+- (CVPixelBufferRef)copyFrame:(CVPixelBufferRef)frame captions:(NSArray<NSString *> *)captions {
     OSType input = CVPixelBufferGetPixelFormatType(frame);
     BOOL direct = input == kCVPixelFormatType_32BGRA || input == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                   input == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-    if (direct && !caption.length) return CVPixelBufferRetain(frame);
+    if (direct && !captions.count) return CVPixelBufferRetain(frame);
     OSType format = direct ? input : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     if (![self preparePoolWithWidth:CVPixelBufferGetWidth(frame) height:CVPixelBufferGetHeight(frame) format:format]) {
         return NULL;
@@ -235,7 +273,7 @@ static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat
         }
     }
 
-    [self prepareOverlayForCaption:caption width:_width height:_height];
+    [self prepareOverlayForCaptions:captions width:_width height:_height];
     if (CVPixelBufferLockBaseAddress(output, 0) != kCVReturnSuccess) {
         CVPixelBufferRelease(output);
         return NULL;

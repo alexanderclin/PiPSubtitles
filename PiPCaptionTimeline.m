@@ -87,7 +87,7 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
     return _cues.count > 0;
 }
 
-- (NSString *)textAtTime:(double)time {
+- (NSArray<NSString *> *)captionsAtTime:(double)time {
     if (!isfinite(time)) return nil;
     NSUInteger lower = 0;
     NSUInteger upper = _cues.count;
@@ -112,12 +112,10 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
         } else {
             [lines insertObject:line atIndex:0];
         }
+        // Only the newest two distinct blocks can contribute a row to the PiP window.
+        if (lines.count == 2) break;
         nextIsFragment = isFragment;
     }
-    return lines.count ? [lines componentsJoinedByString:@"\n"] : nil;
-}
-
-- (NSString *)textForVideoFrameAtTime:(double)time adjustment:(NSTimeInterval)adjustment {
-    return [self textAtTime:time + adjustment];
+    return lines.count ? lines : nil;
 }
 @end
