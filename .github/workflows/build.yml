@@ -10,6 +10,7 @@ on:
       - 'PiPSubtitlePreferences.m'
       - 'Header.h'
       - 'PiPCaptionTimeline.*'
+      - 'PiPCaptionClock.*'
       - 'PiPCaptionPainter.*'
       - 'PiPVideoFeed.*'
       - 'tests/**'
@@ -31,7 +32,7 @@ jobs:
       - name: Test caption timing
         run: |
           clang -fobjc-arc -Wall -Wextra -Werror -I. -framework Foundation \
-            PiPCaptionTimeline.m PiPSubtitlePreferences.m tests/CaptionTimelineTests.m -o "$RUNNER_TEMP/caption-tests"
+            PiPCaptionTimeline.m PiPCaptionClock.m PiPSubtitlePreferences.m tests/CaptionTimelineTests.m -o "$RUNNER_TEMP/caption-tests"
           "$RUNNER_TEMP/caption-tests"
 
       - name: Test caption layout on video pixels

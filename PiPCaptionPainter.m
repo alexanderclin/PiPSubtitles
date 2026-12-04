@@ -17,6 +17,21 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
     return (premultiplied + original * (255 - alpha) + 127) / 255;
 }
 
+// A bounded pass can request a wider layout. Only a complete set of lines is drawn.
+static NSArray *CaptionLines(CTTypesetterRef typesetter, NSString *text, CGFloat width, NSUInteger limit) {
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSUInteger index = 0; index < text.length;) {
+        if (lines.count == limit) return nil;
+        CFIndex count = CTTypesetterSuggestLineBreak(typesetter, index, width);
+        if (!count) count = CTTypesetterSuggestClusterBreak(typesetter, index, width);
+        if (!count) count = [text rangeOfComposedCharacterSequenceAtIndex:index].length;
+        CTLineRef line = CTTypesetterCreateLine(typesetter, CFRangeMake(index, count));
+        [lines addObject:CFBridgingRelease(line)];
+        index += count;
+    }
+    return lines;
+}
+
 @implementation PiPCaptionPainter {
     CVPixelBufferPoolRef _pool;
     void *_transferSession; // VTPixelTransferSession requires iOS 16.
@@ -65,88 +80,64 @@ static unsigned Blend(unsigned original, unsigned premultiplied, unsigned alpha)
     _overlayText = [caption copy];
     _overlayWidth = width;
     _overlayHeight = height;
-    size_t bottomMargin = (size_t)(height * 0.065) & ~(size_t)1;
-    _stripHeight = MIN(height - bottomMargin, (size_t)ceil(height * 0.18)) & ~(size_t)1;
-    _stripTop = (height - bottomMargin - _stripHeight) & ~(size_t)1;
-    if (width < 32 || _stripHeight < 8) return;
+    if (width < 32 || height < 16) return;
 
     CGFloat fontSize = MAX(9, MIN(height * 0.046, width * 0.11));
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
+    if (!font) return;
+    CGFloat lineHeight = ceil(CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font));
+    CGFloat descent = ceil(CTFontGetDescent(font));
+    NSDictionary *attributes = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES,
+    };
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:caption attributes:attributes];
+    CFRelease(font);
+    CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
     CGFloat padX = ceil(fontSize * 0.42);
     CGFloat padY = ceil(fontSize * 0.19);
-    CGFloat maxTextWidth = width * 0.54 - padX * 2;
+    NSArray *lines = CaptionLines(typesetter, caption, width * 0.54 - 2 * padX, 2);
+    if (!lines) lines = CaptionLines(typesetter, caption, width * 0.90 - 2 * padX, NSUIntegerMax);
+    CFRelease(typesetter);
+    CGFloat textWidth = 0;
+    for (id value in lines) {
+        CTLineRef line = (__bridge CTLineRef)value;
+        CGFloat measured = CTLineGetTypographicBounds(line, NULL, NULL, NULL) - CTLineGetTrailingWhitespaceWidth(line);
+        textWidth = MAX(textWidth, ceil(measured));
+    }
+    if (!textWidth) return;
+
+    size_t bottomMargin = (size_t)(height * 0.065) & ~(size_t)1;
+    size_t availableHeight = (height - bottomMargin) & ~(size_t)1;
+    CGFloat boxHeight = lines.count * lineHeight + 2 * padY;
+    CGFloat boxWidth = textWidth + 2 * padX;
+    CGFloat scale = MIN(1, MIN(availableHeight / boxHeight, width / boxWidth));
+    _stripHeight = MIN(availableHeight, ((size_t)ceil(boxHeight * scale) + 1) & ~(size_t)1);
+    _stripTop = (height - bottomMargin - _stripHeight) & ~(size_t)1;
     NSMutableData *pixels = [NSMutableData dataWithLength:width * _stripHeight * 4];
     CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
     CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, width, _stripHeight, 8, width * 4,
-                                                 colors, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CGColorRef white = CGColorCreate(colors, (CGFloat[]){ 1, 1, 1, 1 });
+                                                  colors, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(colors);
-    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fontSize, NULL);
-    if (!context || !font || !white) {
-        if (context) CGContextRelease(context);
-        if (font) CFRelease(font);
-        if (white) CGColorRelease(white);
-        return;
+    if (!context) return;
+    CGContextScaleCTM(context, scale, scale);
+    CGFloat textX = floor((width / scale - textWidth) / 2);
+    CGRect box = CGRectMake(textX - padX, 0, boxWidth, boxHeight);
+    CGFloat radius = MAX(2, fontSize * 0.10);
+    CGPathRef background = CGPathCreateWithRoundedRect(box, radius, radius, NULL);
+    CGContextSetRGBFillColor(context, 0, 0, 0, 0.61);
+    CGContextAddPath(context, background);
+    CGContextFillPath(context);
+    CGPathRelease(background);
+    CGContextSetRGBFillColor(context, 1, 1, 1, 1);
+    CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        CGFloat baseline = padY + descent + (lines.count - 1 - i) * lineHeight;
+        CGContextSetTextPosition(context, textX, baseline);
+        CTLineDraw((__bridge CTLineRef)lines[i], context);
     }
-    NSDictionary *attributes = @{
-        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)white,
-    };
-    NSAttributedString *text = [[NSAttributedString alloc] initWithString:caption attributes:attributes];
-    CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
-    NSAttributedString *ellipsis = [[NSAttributedString alloc] initWithString:@"…" attributes:attributes];
-    CTLineRef token = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)ellipsis);
-    CTLineRef lines[2] = { NULL, NULL };
-    NSUInteger lineCount = 0;
-    CGFloat textWidth = 0;
-    CGFloat lineHeight = ceil(CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font));
-    NSUInteger maxLines = lineHeight * 2 + padY * 2 <= _stripHeight ? 2 : 1;
-    for (CFIndex index = 0; index < (CFIndex)text.length && lineCount < maxLines; lineCount++) {
-        CFIndex count = CTTypesetterSuggestLineBreak(typesetter, index, maxTextWidth);
-        if (!count) count = MAX(1, CTTypesetterSuggestClusterBreak(typesetter, index, maxTextWidth));
-        CTLineRef line = CTTypesetterCreateLine(typesetter, CFRangeMake(index, count));
-        if (lineCount + 1 == maxLines && index + count < (CFIndex)text.length) {
-            NSRange newline = [caption rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet
-                options:0 range:NSMakeRange(index, text.length - index)];
-            CFIndex available = newline.location == NSNotFound ? (CFIndex)text.length - index
-                                                              : (CFIndex)newline.location - index;
-            if (available > count) {
-                CTLineRef remaining = CTTypesetterCreateLine(typesetter, CFRangeMake(index, available));
-                CTLineRef truncated = CTLineCreateTruncatedLine(remaining, maxTextWidth, kCTLineTruncationEnd, token);
-                CFRelease(remaining);
-                if (truncated) {
-                    CFRelease(line);
-                    line = truncated;
-                }
-            }
-        }
-        lines[lineCount] = line;
-        CGFloat width = CTLineGetTypographicBounds(line, NULL, NULL, NULL) - CTLineGetTrailingWhitespaceWidth(line);
-        textWidth = MAX(textWidth, ceil(width));
-        index += count;
-    }
-    if (lineCount && textWidth > 0) {
-        CGFloat textX = floor((width - textWidth) / 2);
-        CGRect box = CGRectMake(textX - padX, 0, textWidth + padX * 2, lineHeight * lineCount + padY * 2);
-        CGFloat radius = MAX(2, fontSize * 0.10);
-        CGPathRef background = CGPathCreateWithRoundedRect(box, radius, radius, NULL);
-        CGContextSetRGBFillColor(context, 0, 0, 0, 0.61);
-        CGContextAddPath(context, background);
-        CGContextFillPath(context);
-        CGPathRelease(background);
-        CGContextSetTextMatrix(context, CGAffineTransformIdentity);
-        for (NSUInteger i = 0; i < lineCount; i++) {
-            CGFloat baseline = padY + ceil(CTFontGetDescent(font)) + (lineCount - 1 - i) * lineHeight;
-            CGContextSetTextPosition(context, textX, baseline);
-            CTLineDraw(lines[i], context);
-        }
-        _overlay = pixels;
-    }
-    for (NSUInteger i = 0; i < lineCount; i++) CFRelease(lines[i]);
-    CFRelease(token);
-    CFRelease(typesetter);
-    CFRelease(font);
-    CGColorRelease(white);
     CGContextRelease(context);
+    _overlay = pixels;
 }
 
 - (CGImageRef)copyCaptionStrip:(NSString *)caption videoWidth:(size_t)width height:(size_t)height

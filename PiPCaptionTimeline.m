@@ -107,11 +107,9 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
         NSString *line = _displayText[index];
         if ([lines containsObject:line]) continue;
         BOOL isFragment = IsShortFragment(_cues[index]);
-        if (isFragment && nextIsFragment) {
-            if (line.length + lines[0].length >= MaximumRollingTextLength) break;
+        if (isFragment && nextIsFragment && line.length + lines[0].length < MaximumRollingTextLength) {
             lines[0] = JoinFragments(line, lines[0]);
         } else {
-            if (lines.count == 2) break;
             [lines insertObject:line atIndex:0];
         }
         nextIsFragment = isFragment;
@@ -120,7 +118,6 @@ static NSString *JoinFragments(NSString *before, NSString *after) {
 }
 
 - (NSString *)textForVideoFrameAtTime:(double)time adjustment:(NSTimeInterval)adjustment {
-    // Account for the short handoff from decoding/compositing to the floating window.
-    return [self textAtTime:time + 0.12 + adjustment];
+    return [self textAtTime:time + adjustment];
 }
 @end

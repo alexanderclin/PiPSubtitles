@@ -7,6 +7,15 @@ static void Require(BOOL condition, NSString *message) {
     exit(1);
 }
 
+static NSData *StripPixels(PiPCaptionPainter *painter, NSString *text, size_t width, size_t height) {
+    CGRect rect;
+    CGImageRef strip = [painter copyCaptionStrip:text videoWidth:width height:height pixelRect:&rect];
+    Require(strip && CGRectContainsRect(CGRectMake(0, 0, width, height), rect), @"Caption must fit inside the picture");
+    NSData *pixels = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(strip)));
+    CGImageRelease(strip);
+    return pixels;
+}
+
 int main(void) {
     @autoreleasepool {
         const size_t width = 640, height = 360;
@@ -85,8 +94,24 @@ int main(void) {
         CVPixelBufferUnlockBaseAddress(painted, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(painted);
 
+        NSString *helix = @"is from Helix Sleep, sponsor of this video, and\nmaker of all the mattresses we have in the house.";
+        NSString *simmer = @"This brand says on the bag they need to simmer\nfor half an hour — that seems long? Time";
+        for (NSArray<NSNumber *> *size in @[@[@1216, @684], @[@640, @360], @[@320, @180], @[@320, @568]]) {
+            size_t w = size[0].unsignedIntegerValue, h = size[1].unsignedIntegerValue;
+            // Identical prefixes must produce different pixels when the formerly hidden suffix changes.
+            NSData *original = StripPixels(painter, helix, w, h);
+            Require(![original isEqual:StripPixels(painter, [helix stringByReplacingOccurrencesOfString:@"house."
+                withString:@"hotel."], w, h)], @"Final letters of house were clipped");
+            original = StripPixels(painter, simmer, w, h);
+            Require(![original isEqual:StripPixels(painter, [simmer stringByReplacingOccurrencesOfString:@"Time"
+                withString:@"Done"], w, h)], @"The second authored line was lost after wrapping the first");
+            original = StripPixels(painter, [simmer stringByAppendingString:@"\nOne more speaker"], w, h);
+            Require(![original isEqual:StripPixels(painter, [simmer stringByAppendingString:@"\nOne more sentence"], w, h)],
+                @"Additional caption lines should remain visible");
+        }
+
         CVPixelBufferRef narrow = [painter copyFrame:source caption:
-            @"Ground and with 32 HP left takes a few health packs while heading back to spawn"];
+            @"Ground and with 32 HP left takes a few health packs"];
         Require(narrow != NULL, @"The painter returned no wrapped frame");
         Require(CVPixelBufferLockBaseAddress(narrow, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
             @"Cannot inspect the wrapped frame");

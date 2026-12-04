@@ -16,6 +16,7 @@
 #import "Header.h"
 #import "PiPCaptionPainter.h"
 #import "PiPCaptionTimeline.h"
+#import "PiPCaptionClock.h"
 #import "PiPVideoFeed.h"
 #include <math.h>
 
@@ -235,8 +236,10 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 - (void)refreshCaptions;
 - (void)invalidateCaptionFrame;
 - (BOOL)hasCaptionTrack;
+- (double)playerTime;
 - (double)mediaTime;
 - (NSString *)captionAtMediaTime:(double)mediaTime;
+- (NSString *)captionAtPresentationTime:(double)time;
 - (NSString *)prepare;
 - (void)tick;
 - (void)stop;
@@ -696,13 +699,15 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     [self requestMediaPiP];
 }
 
-- (double)mediaTime {
+- (double)playerTime {
     YTPlayerViewController *player = self.player;
-    double playerTime = NAN;
-    if ([player respondsToSelector:@selector(currentVideoMediaTime)]) {
-        playerTime = [player currentVideoMediaTime];
-        if (playerTime < 0) playerTime = NAN;
-    }
+    if (![player respondsToSelector:@selector(currentVideoMediaTime)]) return NAN;
+    double time = player.currentVideoMediaTime;
+    return time >= 0 && isfinite(time) ? time : NAN;
+}
+
+- (double)mediaTime {
+    double playerTime = [self playerTime];
     CMTimebaseRef timebase = self.sourceLayer.controlTimebase;
     double rendererTime = timebase ? CMTimeGetSeconds(CMTimebaseGetTime(timebase)) : NAN;
     // An aligned renderer timebase advances continuously even between player status updates.
@@ -856,8 +861,13 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (NSString *)captionAtMediaTime:(double)mediaTime {
+    // The separate player composites then enqueues this frame for display.
+    return [self captionAtPresentationTime:mediaTime + 0.12];
+}
+
+- (NSString *)captionAtPresentationTime:(double)time {
     if (!PiPSubCaptionsEnabled || self.player.isPlayingAd) return nil;
-    return isfinite(mediaTime) ? [_timeline textForVideoFrameAtTime:mediaTime adjustment:PiPSubCaptionAdjustment] : [self visibleCaptionText];
+    return isfinite(time) ? [_timeline textForVideoFrameAtTime:time adjustment:PiPSubCaptionAdjustment] : [self visibleCaptionText];
 }
 
 - (void)invalidateCaptionFrame {
@@ -1140,6 +1150,9 @@ static BOOL PiPSubIsYouTubeOwner(id owner) {
 static PiPNativeCaptionSession *PiPSubNativeSession;
 
 @implementation PiPNativeCaptionSession {
+    PiPCaptionClock *_captionClock;
+    id _timebaseIdentity;
+    CFTimeInterval _nextClockDiagnostic;
     UIImageView *_strip;
     PiPCaptionPainter *_stripPainter;
     NSString *_displayedCaption;
@@ -1190,6 +1203,33 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     return nil;
 }
 
+- (double)mediaTime {
+    AVSampleBufferDisplayLayer *layer = self.stockController.contentSource.sampleBufferDisplayLayer;
+    CMTimebaseRef timebase = layer.controlTimebase;
+    if (!timebase) {
+        if (@available(iOS 17.0, *)) timebase = layer.sampleBufferRenderer.timebase;
+        else timebase = layer.timebase;
+    }
+    BOOL newClock = !_captionClock || _timebaseIdentity != (__bridge id)timebase;
+    if (newClock) {
+        _captionClock = [PiPCaptionClock new];
+        _timebaseIdentity = (__bridge id)timebase;
+    }
+    double renderer = timebase ? CMTimeGetSeconds(CMTimebaseGetTime(timebase)) : NAN;
+    double player = [self playerTime];
+    BOOL wasUsingRenderer = _captionClock.usingRenderer;
+    CFTimeInterval now = CACurrentMediaTime();
+    double position = [_captionClock timeWithPlayer:player renderer:renderer hostTime:now
+                                              paused:[self youtubePlaybackPaused]];
+    double gap = _lastTick ? now - _lastTick : 0;
+    if (newClock || (now >= _nextClockDiagnostic && (wasUsingRenderer != _captionClock.usingRenderer || gap > 0.25))) {
+        PiPSubLog([NSString stringWithFormat:@"Native caption clock using %@ (video %.3f, player %.3f, tick gap %.0f ms)",
+            _captionClock.usingRenderer ? @"renderer" : @"player", renderer, player, gap * 1000]);
+        _nextClockDiagnostic = now + 2;
+    }
+    return position;
+}
+
 - (void)tick {
     CFTimeInterval now = CACurrentMediaTime();
     if (!self.stockController.pictureInPictureActive) {
@@ -1234,7 +1274,7 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     } else if (host.subviews.lastObject != _strip) {
         [host bringSubviewToFront:_strip];
     }
-    NSString *caption = [self captionAtMediaTime:position];
+    NSString *caption = [self captionAtPresentationTime:position];
     CGRect bounds = host.bounds;
     CGFloat scale = MIN(host.window.screen.scale, 2048.0 / MAX(bounds.size.width, bounds.size.height));
     if (!moved && _hostScale == scale && CGRectEqualToRect(_hostBounds, bounds) &&
@@ -1598,14 +1638,14 @@ static void PiPSubStockStopped(AVPictureInPictureController *stock) {
     PiPSubRegisterDefaults(defaults);
     PiPSubCaptionsEnabled = [defaults boolForKey:PiPSubtitlesKey];
     PiPSubCaptionAdjustment = PiPSubTimingAdjustment(defaults);
-    PiPSubLog(@"=== launch === loaded (0.2.9, PiP subtitle settings)");
+    PiPSubLog(@"=== launch === loaded (0.2.10, full captions and renderer timing)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter addObserverForName:PiPSubPreferencesChanged object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if ([PiPSubLoggingKey isEqual:note.object]) {
-                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.9)");
+                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.10)");
                 return;
             }
             BOOL enabled = [defaults boolForKey:PiPSubtitlesKey];
