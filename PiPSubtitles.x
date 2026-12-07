@@ -6,6 +6,7 @@
 #import <YouTubeHeader/HAMSBDLSampleBufferRenderingView.h>
 #import <YouTubeHeader/MLCaption.h>
 #import <YouTubeHeader/MLFormat3Captions.h>
+#import <YouTubeHeader/MLInnerTubeCaptionController.h>
 #import <YouTubeHeader/MLPIPController.h>
 #import <YouTubeHeader/MLPIPControllerImpl.h>
 #import <YouTubeHeader/YTFormat3CaptionViewController.h>
@@ -16,6 +17,7 @@
 #import "Header.h"
 #import "PiPCaptionPainter.h"
 #import "PiPCaptionTimeline.h"
+#import "PiPCaptionSelection.h"
 #import "PiPCaptionClock.h"
 #import "PiPVideoFeed.h"
 #include <math.h>
@@ -79,6 +81,17 @@ static id PiPSubValue(id object, NSString *key) {
     } @catch (NSException *exception) {
         return nil;
     }
+}
+
+static PiPCaptionSelection PiPSubPlayerCaptionSelection(YTPlayerViewController *player) {
+    YTSingleVideoController *video = [player respondsToSelector:@selector(activeVideo)] ? player.activeVideo : nil;
+    id trackOwner = video;
+    if (![trackOwner respondsToSelector:@selector(activeCaptionTrack)]) {
+        trackOwner = PiPSubValue(video, @"playerItem");
+    }
+    // A nil track on an object with this selector is an explicit no-track state.
+    if (![trackOwner respondsToSelector:@selector(activeCaptionTrack)]) return PiPCaptionSelectionUnknown;
+    return [trackOwner activeCaptionTrack] ? PiPCaptionSelectionOn : PiPCaptionSelectionOff;
 }
 
 static NSString *PiPSubCaptionText(MLCaption *caption) {
@@ -252,6 +265,7 @@ static BOOL PiPSubAllowsAutomaticStart(AVPictureInPictureController *controller)
 - (void)refreshCaptions;
 - (void)invalidateCaptionFrame;
 - (BOOL)hasCaptionTrack;
+- (BOOL)captionsDisabledInPlayer;
 - (double)playerTime;
 - (double)mediaTime;
 - (NSArray<NSString *> *)captionsAtMediaTime:(double)mediaTime;
@@ -275,6 +289,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     YTIntervalTree *_captionTree;
     NSUInteger _captionCount;
     NSString *_captionVideoID;
+    PiPCaptionSelection _captionSelection;
     PiPCaptionTimeline *_timeline;
     BOOL _redrawCaption;
     NSTimeInterval _nextCaptionRefresh;
@@ -331,17 +346,33 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     id currentVC = PiPSubValue(overlay, @"_captionOverlayViewController");
     if ([currentVC isKindOfClass:NSClassFromString(@"YTFormat3CaptionViewController")]) vc = currentVC;
     if (!vc) vc = self.captionController;
-    MLFormat3Captions *track = PiPSubValue(vc, @"_currentCaptions");
     NSString *videoID = [self.player respondsToSelector:@selector(currentVideoID)] ? self.player.currentVideoID : nil;
+    BOOL sameVideo = _captionVideoID == videoID || [_captionVideoID isEqualToString:videoID];
+    BOOL foreground = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+    PiPCaptionSelection reported = PiPSubPlayerCaptionSelection(self.player);
+    // Hiding the inline view during PiP is not a change to the player's CC selection.
+    if (!self.requestedStart && !self.stockController.pictureInPictureActive) {
+        NSNumber *hidden = PiPSubValue(vc, @"_captionsHidden");
+        if (hidden.boolValue) reported = PiPCaptionSelectionOff;
+        else if (hidden && reported == PiPCaptionSelectionUnknown) reported = PiPCaptionSelectionOn;
+    }
+
+    BOOL wasOff = self.captionsDisabledInPlayer;
+    _captionSelection = PiPCaptionSelectionAfterUpdate(_captionSelection, reported, sameVideo, foreground);
+    BOOL off = self.captionsDisabledInPlayer;
+    if (off != wasOff) {
+        [self invalidateCaptionFrame];
+        PiPSubLog(off ? @"YouTube CC off: cleared PiP captions" : @"YouTube CC on: resumed PiP caption lookup");
+    }
+
+    MLFormat3Captions *track = off ? nil : PiPSubValue(vc, @"_currentCaptions");
     // The inline view can release its track when the video moves to the PiP window.
-    if (!track && self.requestedStart && UIApplication.sharedApplication.applicationState != UIApplicationStateActive &&
-        _captionTrack && videoID && [videoID isEqualToString:_captionVideoID]) return;
-    if (!self.requestedStart && [PiPSubValue(vc, @"_captionsHidden") boolValue]) track = nil;
+    if (!off && !track && self.requestedStart && !foreground && _captionTrack && videoID && sameVideo) return;
     YTIntervalTree *tree = [track respondsToSelector:@selector(captions)] ? track.captions : nil;
     if (![tree respondsToSelector:@selector(enumerateAllIntervalsWithBlock:)] ||
         ![tree respondsToSelector:@selector(count)]) tree = nil;
     NSUInteger count = tree.count;
-    if (track == _captionTrack && tree == _captionTree && count == _captionCount) return;
+    if (sameVideo && track == _captionTrack && tree == _captionTree && count == _captionCount) return;
     _captionVideoID = [videoID copy];
     _captionTrack = track;
     _captionTree = tree;
@@ -357,7 +388,11 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (BOOL)hasCaptionTrack {
-    return _timeline.hasCues;
+    return !self.captionsDisabledInPlayer && _timeline.hasCues;
+}
+
+- (BOOL)captionsDisabledInPlayer {
+    return _captionSelection == PiPCaptionSelectionOff;
 }
 
 - (CVPixelBufferRef)copyVideoFrame CF_RETURNS_RETAINED {
@@ -535,7 +570,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     UIView *anchor = self.anchorView;
     if (!PiPSubVisibleWindow(anchor) || !anchor.superview) return @"YouTube has no visible source view for AVKit";
     [self refreshCaptions];
-    if (!_timeline.hasCues) {
+    if (![self hasCaptionTrack]) {
         return self.captionController ? @"Caption view has no selected, readable track" : @"YouTube caption view unavailable";
     }
 
@@ -815,7 +850,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
     [self updatePlaybackClockAtTime:mediaTime];
     if (self.automatic && !self.requestedStart && !self.active) {
         AVPictureInPictureController *stock = self.stockController;
-        if (!stock || stock.pictureInPictureActive || !_timeline.hasCues ||
+        if (!stock || stock.pictureInPictureActive || ![self hasCaptionTrack] ||
             (UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
              (!PiPSubVisibleWindow(self.anchorView) || PiPSubLatestStockController != stock))) {
             [self finish];
@@ -883,7 +918,7 @@ static __weak AVPictureInPictureController *PiPSubBypassController;
 }
 
 - (NSArray<NSString *> *)captionsAtPresentationTime:(double)time {
-    if (!PiPSubCaptionsEnabled || self.player.isPlayingAd) return nil;
+    if (!PiPSubCaptionsEnabled || self.captionsDisabledInPlayer || self.player.isPlayingAd) return nil;
     return isfinite(time) ? [_timeline captionsAtTime:time] : [self visibleCaptions];
 }
 
@@ -1271,12 +1306,15 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
         self.requestedStart = YES;
         PiPSubLog(@"Native YouTube PiP active with caption observer");
     }
-    _strip.hidden = !PiPSubCaptionsEnabled;
-    if (!PiPSubCaptionsEnabled) return;
+    if (!PiPSubCaptionsEnabled) {
+        _strip.hidden = YES;
+        return;
+    }
     if (now >= _nextTrackCheck) {
         [self refreshCaptions];
         _nextTrackCheck = now + 0.25;
     }
+    _strip.hidden = self.captionsDisabledInPlayer;
     double position = [self mediaTime];
     if (_lastTick && isfinite(position) && isfinite(_lastPosition) &&
         fabs(position - _lastPosition) > 2.5 + 4 * (now - _lastTick)) {
@@ -1289,6 +1327,7 @@ static PiPNativeCaptionSession *PiPSubNativeSession;
     }
     _lastTick = now;
     _lastPosition = position;
+    if (_strip.hidden) return;
     UIView *host = [self presentationHost];
     if (!host || CGRectIsEmpty(host.bounds)) {
         if (!_loggedMissingHost && now > _startDeadline) {
@@ -1379,10 +1418,13 @@ static BOOL PiPSubCanUseNativeWindow(AVPictureInPictureController *stock) {
 
 static void PiPSubPrepareNativeCaptions(AVPictureInPictureController *stock) {
     if (!stock || !PiPSubIsEnabled() || !PiPSubCanUseNativeWindow(stock) || PiPSubCurrentSession) return;
-    if (PiPSubNativeSession.stockController == stock) return;
+    if (PiPSubNativeSession.stockController == stock) {
+        if (!stock.pictureInPictureActive) [PiPSubNativeSession refreshCaptions];
+        return;
+    }
     PiPNativeCaptionSession *session = (PiPNativeCaptionSession *)PiPSubMakeSession(stock, PiPNativeCaptionSession.class);
+    if (!session.player && !session.captionController) return;
     [session refreshCaptions];
-    if (![session hasCaptionTrack]) return;
     [PiPSubNativeSession finish];
     PiPSubNativeSession = session;
     [session observe];
@@ -1440,6 +1482,13 @@ static BOOL PiPSubStart(AVPictureInPictureController *stock, PiPSubStartCompleti
         return NO; // Let the original start method and its completion run normally.
     }
     if (stock == current.stockController) {
+        if (current.automatic && !current.requestedStart) {
+            [current refreshCaptions];
+            if (![current hasCaptionTrack]) {
+                [current finish];
+                return NO;
+            }
+        }
         if (completion) {
             if (current.active && !current.stopping) completion(nil);
             else if (current.stopping) completion([NSError errorWithDomain:NSCocoaErrorDomain
@@ -1670,14 +1719,14 @@ static void PiPSubStockStopped(AVPictureInPictureController *stock) {
     PiPSubTextScale = PiPSubSizePercent(defaults) / 100.0;
     PiPSubBackgroundOpacity = PiPSubOpacityPercent(defaults) / 100.0;
     PiPSubCaptionAlignment = PiPSubAlignment(defaults);
-    PiPSubLog(@"=== launch === loaded (0.2.14, adjustable subtitle alignment)");
+    PiPSubLog(@"=== launch === loaded (0.2.15, respects YouTube CC off)");
     %init;
     PiPInstallRendererFeed();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter addObserverForName:PiPSubPreferencesChanged object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if ([PiPSubLoggingKey isEqual:note.object]) {
-                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.14)");
+                PiPSubLog(@"Logging enabled (PiPSubtitles 0.2.15)");
                 return;
             }
             BOOL enabled = [defaults boolForKey:PiPSubtitlesKey];

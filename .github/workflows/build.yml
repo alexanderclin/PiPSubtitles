@@ -10,6 +10,7 @@ on:
       - 'PiPSubtitlePreferences.m'
       - 'Header.h'
       - 'PiPCaptionTimeline.*'
+      - 'PiPCaptionSelection.h'
       - 'PiPCaptionClock.*'
       - 'PiPCaptionPainter.*'
       - 'PiPVideoFeed.*'

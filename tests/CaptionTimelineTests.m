@@ -1,3 +1,4 @@
+#import "PiPCaptionSelection.h"
 #import "PiPCaptionTimeline.h"
 #import "PiPCaptionClock.h"
 #import "Header.h"
@@ -18,6 +19,27 @@ static void ExpectTime(double actual, double expected) {
     if (isfinite(actual) && fabs(actual - expected) < 0.001) return;
     NSLog(@"Expected media time %.3f, got %.3f", expected, actual);
     exit(1);
+}
+
+static void TestCaptionSelection(void) {
+    PiPCaptionSelection selection = PiPCaptionSelectionAfterUpdate(PiPCaptionSelectionUnknown,
+        PiPCaptionSelectionOn, NO, YES);
+    if (selection != PiPCaptionSelectionOn) exit(1);
+
+    // Turning CC off in YouTube wins even while the cue data is still cached.
+    selection = PiPCaptionSelectionAfterUpdate(selection, PiPCaptionSelectionOff, YES, YES);
+    if (selection != PiPCaptionSelectionOff) exit(1);
+    selection = PiPCaptionSelectionAfterUpdate(selection, PiPCaptionSelectionUnknown, YES, NO);
+    if (selection != PiPCaptionSelectionOff) exit(1);
+
+    selection = PiPCaptionSelectionAfterUpdate(selection, PiPCaptionSelectionOn, YES, YES);
+    if (selection != PiPCaptionSelectionOn) exit(1);
+    // PiP may temporarily lose the inline caption selection on backgrounding.
+    if (PiPCaptionSelectionAfterUpdate(selection, PiPCaptionSelectionOff, YES, NO) != PiPCaptionSelectionOn) exit(1);
+    // The selection of a previous video must not leak into the next one.
+    if (PiPCaptionSelectionAfterUpdate(selection, PiPCaptionSelectionOff, NO, NO) != PiPCaptionSelectionOff) exit(1);
+    if (PiPCaptionSelectionAfterUpdate(PiPCaptionSelectionOff, PiPCaptionSelectionUnknown, NO, YES)
+        != PiPCaptionSelectionUnknown) exit(1);
 }
 
 static void TestCaptionClock(void) {
@@ -53,6 +75,7 @@ static void TestCaptionClock(void) {
 int main(void) {
     @autoreleasepool {
         TestCaptionClock();
+        TestCaptionSelection();
         if (Cue(3, 2, @"bad interval") || Cue(0, 1, @"  ") || Cue(NAN, 1, @"bad time")) return 1;
         PiPCaptionTimeline *timeline = [[PiPCaptionTimeline alloc] initWithCues:@[
             Cue(6, 9, @"Long caption"),
